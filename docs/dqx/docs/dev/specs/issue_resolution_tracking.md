@@ -138,9 +138,21 @@ AUTO CDC flow keyed by `(dataset_id, rule_fingerprint)`, fed from the per-check 
 
 | Mode | When | How |
 |---|---|---|
-| **v1 — Standalone streaming table** | Jobs, notebooks, DQX workflows | DQX appends observations to a Delta table (`RunConfig.issue_observations_config`) using the existing append write path. The history table is a Databricks SQL standalone streaming table with inline `FLOW AUTO CDC` (system-managed serverless pipeline). Created by the **DQX installer** per run config (using `RunConfig.warehouse_id`) or the **public API**. |
+| **v1 — Standalone streaming table** | Jobs, notebooks, DQX workflows | DQX appends observations to a Delta table (`RunConfig.issue_observations_config`) using the existing append write path. The history table is a Databricks SQL standalone streaming table with inline `FLOW AUTO CDC` (system-managed serverless pipeline). It is just an idempotent SQL statement, so **no installer step is needed**: DQX runs `CREATE OR REFRESH STREAMING TABLE ...` itself (see below). |
 | **v1 — Inside the user's SDP pipeline** | User already runs DQX in Lakeflow / SDP | A helper adds the AUTO CDC flow to the user's pipeline, reading the checked stream directly; the observations table is optional. |
 | **v2 — Add flows to a chosen pipeline** | Cost reduction | Users point DQX at an existing pipeline to host the flows, avoiding a separate serverless pipeline per streaming table. |
+
+**Creating and refreshing the standalone streaming table.** `CREATE OR REFRESH STREAMING TABLE` creates the table
+on first execution and refreshes it on every later one, so a single statement covers both:
+
+- **Auto:** after appending observations, the engine runs the statement (optional; the user can instead rely on a
+  `SCHEDULE` clause in the DDL and let DQX only create the table).
+- **Execution path:** `spark.sql` when running on serverless compute or a SQL warehouse; otherwise the SQL Statement
+  Execution API via the injected *WorkspaceClient* and a configured `warehouse_id` (classic clusters cannot create
+  standalone streaming tables).
+- **DIY:** `get_ddl()` returns the generated, validated statement so users can run it from Databricks SQL, a job
+  task, or a bundle — DQX does not need to own it.
+- The DQX installer / workflows simply go through the same path; nothing extra is deployed.
 
 Public API sketch:
 
@@ -157,8 +169,8 @@ history = DQIssueHistory(
         observation_retention_days=90,
     ),
 )
-history.create(warehouse_id="...")   # generates + executes validated DDL
-history.refresh()                    # REFRESH STREAMING TABLE
+history.get_ddl()                     # generated, validated CREATE OR REFRESH STREAMING TABLE statement
+history.create_or_refresh()           # executes it (spark.sql on serverless, else Statement Execution API)
 
 engine = DQEngine(ws, observer=observer, issue_history=history)
 # apply_checks*_and_save_in_table appends observations automatically when configured
@@ -234,6 +246,8 @@ vacuum step; tracing via §5.6 works within the retention window. The history ta
 7. Observation volume: emit every evaluated row, or only keys whose failed set may have changed?
 8. `dataset_id` for DataFrame-only use: required argument, or derived?
 9. Spark Connect: keep schema analysis RPCs out of the observation path.
+10. Auto refresh after each run: does `CREATE OR REFRESH` block until the refresh completes, and should DQX run it
+    asynchronously (or default to `SCHEDULE`) to keep it off the check run's critical path?
 
 ## 10. Test plan
 
@@ -247,7 +261,7 @@ vacuum step; tracing via §5.6 works within the retention window. The history ta
 ## 11. Rollout
 
 1. Spec agreed (this PR).
-2. Observations + standalone streaming table + episode view (v1), installer and API.
+2. Observations + standalone streaming table (created / refreshed by DQX via SQL) + episode view (v1).
 3. In-pipeline helper for SDP users.
 4. Docs guide under `docs/dqx/docs/guide/` tagged beta.
 5. v2: add flows to a user-chosen pipeline. Studio issues view as a separate `DQX App` issue.
