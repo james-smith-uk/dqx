@@ -237,17 +237,16 @@ vacuum step; tracing via §5.6 works within the retention window. The history ta
 
 1. Is `TRACK HISTORY ON` supported for standalone streaming tables with inline `FLOW AUTO CDC`? If not, project only
    tracked columns into the history table and keep everything else in observations.
-2. AUTO CDC availability outside Databricks (open-source SDP) — affects whether a non-Databricks fallback is needed.
-3. Snapshot mode (absent key → `ROW_MISSING`) and its misconfiguration risk on incremental feeds.
-4. Rows that fall outside a check's `filter`: stay open, or close as `OUT_OF_SCOPE`?
-5. Track warnings by default, or errors only?
-6. `rule_fingerprint` hashes *name*, *criticality*, *function*, *arguments*, *filter*, *for_each_column*: a criticality
+2. Snapshot mode (absent key → `ROW_MISSING`) and its misconfiguration risk on incremental feeds.
+3. Rows that fall outside a check's `filter`: stay open, or close as `OUT_OF_SCOPE`?
+4. Track warnings by default, or errors only?
+5. `rule_fingerprint` hashes *name*, *criticality*, *function*, *arguments*, *filter*, *for_each_column*: a criticality
    change or rename closes episodes as `RULE_CHANGED`. Acceptable for v1?
-7. Observation volume: emit every evaluated row, or only keys whose failed set may have changed?
-8. `dataset_id` for DataFrame-only use: required argument, or derived?
-9. Spark Connect: keep schema analysis RPCs out of the observation path.
-10. Auto refresh after each run: does `CREATE OR REFRESH` block until the refresh completes, and should DQX run it
-    asynchronously (or default to `SCHEDULE`) to keep it off the check run's critical path?
+6. Observation volume: emit every evaluated row, or only keys whose failed set may have changed?
+7. `dataset_id` for DataFrame-only use: required argument, or derived?
+8. Spark Connect: keep schema analysis RPCs out of the observation path.
+9. Auto refresh after each run: does `CREATE OR REFRESH` block until the refresh completes, and should DQX run it
+   asynchronously (or default to `SCHEDULE`) to keep it off the check run's critical path?
 
 ## 10. Test plan
 
