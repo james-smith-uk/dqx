@@ -84,29 +84,33 @@ build_issue_observations(
 | `source_file_path`, `source_row_index` | STRING, BIGINT | Fallback for non-Delta sources; nullable |
 | `is_delete` | BOOLEAN | From `apply_as_deletes` |
 
-If a batch contains several records for one key, all are emitted; ordering is resolved by AUTO CDC's `SEQUENCE BY`.
+**What gets written: changes only.** An observation is written only when a key's failed set **changes** relative to
+its last known failed set (empty for keys with no open issues):
 
-**What gets written.** Passes are only written when they can resolve something. A row produces an observation when:
+- **Effective failed set** = this run's `failed_fingerprints` ∪ (last known set ∩ `skipped_fingerprints`), so a
+  skipped check carries its previous state forward instead of looking like a pass.
+- Write when effective set ≠ last known set. This covers new failures, additional or fewer failing checks, full
+  resolution (non-empty → empty), and `RULE_CHANGED` / `RULE_REMOVED` (the old fingerprint drops out of the set).
+- Deletes (`apply_as_deletes`) are written only for keys with open issues.
+- With several records for one key in a batch, they are ordered by `sequence_by` and compared consecutively; only
+  records that change the set are written.
 
-1. it fails at least one row-level check (`failed_fingerprints` non-empty), **or**
-2. its key currently has **open issues** — the observation carries its (possibly empty) current failed set, which
-   resolves the checks that now pass, **or**
-3. it matches `apply_as_deletes` **and** its key has open issues.
+Rows that stay clean, and rows that keep failing the same checks, are not written. Volume scales with **transitions**,
+not with input size or the number of open issues. The trade-off — accepted — is that there is no `last_seen_run_id`
+or per-run occurrence count; the history records when an issue opened, changed and resolved.
 
-Rows that pass and have no open issues — normally the vast majority — are not written. Volume therefore scales with
-failures and resolutions, not with input size.
-
-**Open-key lookup.** Rules 2 and 3 need the set of keys with open issues at check time. It is read (not merged) and
-semi-joined to the checked DataFrame on the key columns; the open set is usually small enough to broadcast:
+**Open-key lookup.** The comparison needs each open key's last known failed set at check time. It is read (not
+merged) and joined to the checked DataFrame on the key columns; the open set is usually small enough to broadcast:
 
 - From the history table: current versions (`__END_AT IS NULL`) with non-empty `failed_fingerprints`.
-- **Plus** keys failing in observations not yet processed by the history table. The history refreshes
+- **Overlaid with** the latest observation per key not yet processed by the history table. The history refreshes
   asynchronously (`TRIGGER ON UPDATE AT MOST EVERY ...`), so a key that failed in the previous run may not be in the
-  history yet; without this, its pass in the next run would be dropped and the issue would never close. Because every
-  processed observation updates its key's current version in place (untracked `run_time`), `max(run_time)` over the
-  history is the processing watermark, and observations with `run_time` above it are unioned in.
+  history yet; without this, its pass in the next run would be dropped and the issue would never close. Every
+  processed observation sets `run_time` on its key's current version, so `max(run_time)` over the history is the
+  processing watermark, and observations with `run_time` above it take precedence.
 
-On the very first run (no history table yet) the open set is empty and only failures are written.
+On the very first run (no history table yet) the open set is empty and only failures are written. This lookup applies
+to the standalone mode; see §5.5 for the in-pipeline mode, where reading the history table is not allowed.
 
 ### 5.2 Issue history via AUTO CDC (SCD Type 2)
 
@@ -167,8 +171,22 @@ AUTO CDC flow keyed by `(dataset_id, rule_fingerprint)`, fed from the per-check 
 | Mode | When | How |
 |---|---|---|
 | **v1 — Standalone streaming table** | Jobs, notebooks, DQX workflows | DQX appends observations to a Delta table (`RunConfig.issue_observations_config`) using the existing append write path. The history table is a Databricks SQL standalone streaming table with inline `FLOW AUTO CDC` (system-managed serverless pipeline). It is just an idempotent SQL statement, so **no installer step is needed**: DQX runs `CREATE OR REFRESH STREAMING TABLE ...` itself (see below). |
-| **v1 — Inside the user's SDP pipeline** | User already runs DQX in Lakeflow / SDP | A helper adds the AUTO CDC flow to the user's pipeline, reading the checked stream directly; the observations table is optional. |
+| **v1 — Inside the user's SDP pipeline** | User already runs DQX in Lakeflow / SDP | A helper adds a change-detection flow and the AUTO CDC flow to the user's pipeline, reading the checked stream directly (see *In-pipeline change detection* below). |
 | **v2 — Add flows to a chosen pipeline** | Cost reduction | Users point DQX at an existing pipeline to host the flows, avoiding a separate serverless pipeline per streaming table. |
+
+**In-pipeline change detection.** The standalone open-key lookup (§5.1) cannot be used inside a pipeline: a flow
+that reads the AUTO CDC target to produce that target's own input is a dependency cycle, which pipelines reject at
+validation (a batch `spark.read.table` read does not avoid it). Instead, the helper adds a stateful flow using
+**`transformWithState`**, keyed by `(dataset_id, key columns)`:
+
+- State per key = last known failed set. The flow applies the same rules as §5.1 (effective set with skipped checks
+  carried forward) and emits a record only when the set changes; the output streaming table feeds the AUTO CDC flow.
+- State is cleared when a key's set becomes empty or the key is deleted, so state size equals the number of keys
+  with open issues; a TTL is configurable for keys that go quiet.
+- A pipeline full refresh clears both the checkpoints (state) and the history table and reprocesses the source, so
+  they are rebuilt consistently.
+- Requirements: DBR 16.2+ (Python on standard access mode 16.3+), RocksDB state store (default from DBR 17.3 LTS).
+  Use row-based `transformWithState`, not `transformWithStateInPandas`, so real-time mode is not excluded.
 
 **Creating and refreshing the standalone streaming table.** `CREATE OR REFRESH STREAMING TABLE` is idempotent, so
 DQX simply runs it when the history table is first needed:
@@ -238,7 +256,7 @@ transformation; otherwise these columns are null and tracing is best-effort.
 
 ### 5.7 Retention
 
-Observations hold one record per failing or resolving row per run (§5.1). Retention is configurable (default 90 days), enforced by a
+Observations hold one record per failed-set transition (§5.1). Retention is configurable (default 90 days), enforced by a
 vacuum step; tracing via §5.6 works within the retention window. The history table is retained indefinitely.
 
 ## 6. Sink-pattern guidance
@@ -274,24 +292,22 @@ vacuum step; tracing via §5.6 works within the retention window. The history ta
 3. Track warnings by default, or errors only?
 4. `rule_fingerprint` hashes *name*, *criticality*, *function*, *arguments*, *filter*, *for_each_column*: a criticality
    change or rename closes episodes as `RULE_CHANGED`. Acceptable for v1?
-5. Rows that keep failing the same checks are still written every run (keeps `last_seen` / occurrence counts
-   current). Skip them too — only write when the failed set changes — at the cost of losing those fields?
-6. `dataset_id` for DataFrame-only use: required argument, or derived?
-7. Spark Connect: keep schema analysis RPCs out of the observation path.
-8. Dependence on a Beta feature: the inline `FLOW AUTO CDC` form of standalone streaming tables is Beta (DBR 17.3+,
+5. `dataset_id` for DataFrame-only use: required argument, or derived?
+6. Spark Connect: keep schema analysis RPCs out of the observation path.
+7. Dependence on a Beta feature: the inline `FLOW AUTO CDC` form of standalone streaming tables is Beta (DBR 17.3+,
    Preview channel). Acceptable for a beta DQX feature, or wait for GA?
-9. In-pipeline mode (SDP): the open-key lookup reads the history table, which is a target of the same pipeline.
-   Is reading it from the observation flow allowed (no cycle), or does in-pipeline mode need a different approach
-   (e.g. a separate open-keys table, or writing all passes)?
+8. Streaming `*_and_save_in_table` in standalone mode could use the same `transformWithState` change detection as
+   the in-pipeline mode instead of the per-micro-batch open-key lookup. Worth it in v1, or batch-style lookup only?
 
 ## 10. Test plan
 
-- **Unit**: observation building (failures, skips, deletes, dataset-level separation, missing `_metadata`, passes
-  written only for open keys, open-key lookup including observations above the history watermark);
+- **Unit**: observation building (failures, skips, deletes, dataset-level separation, missing `_metadata`, change-only
+  writes, skipped checks carried forward, open-key lookup including observations above the history watermark);
   episode derivation over synthetic version sequences (open, still open, pass, reopen, rule changed / removed,
   delete, skipped); DDL generation and identifier / predicate validation.
 - **Integration**: multi-run end-to-end per sink pattern (append, SCD1, SCD2, overwrite), batch and streaming,
-  standalone streaming table and in-pipeline flow, out-of-order data, traceability join.
+  standalone streaming table and in-pipeline flow (including `transformWithState` state after restart and full
+  refresh), out-of-order data, traceability join.
 - **Perf**: observation append cost and open-key semi-join vs input size and open-issue count; history refresh vs number of keys.
 
 ## 11. Rollout
