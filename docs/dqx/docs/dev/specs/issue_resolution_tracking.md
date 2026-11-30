@@ -52,7 +52,7 @@ The obvious alternative is a view / materialized view over the user's sink. It d
 - SCD1 and overwrite sinks destroy the failing version altogether.
 
 At check time DQX knows all of it: which keys were evaluated, the run metadata, the rule set, and which checks were
-skipped. So DQX emits an **issue observation** per evaluated row, and history is built from observations. This makes
+skipped. So DQX emits an **issue observation** for every evaluated row that fails or resolves something (§5.1), and history is built from observations. This makes
 the design independent of the sink pattern.
 
 ## 5. Design
@@ -85,6 +85,28 @@ build_issue_observations(
 | `is_delete` | BOOLEAN | From `apply_as_deletes` |
 
 If a batch contains several records for one key, all are emitted; ordering is resolved by AUTO CDC's `SEQUENCE BY`.
+
+**What gets written.** Passes are only written when they can resolve something. A row produces an observation when:
+
+1. it fails at least one row-level check (`failed_fingerprints` non-empty), **or**
+2. its key currently has **open issues** — the observation carries its (possibly empty) current failed set, which
+   resolves the checks that now pass, **or**
+3. it matches `apply_as_deletes` **and** its key has open issues.
+
+Rows that pass and have no open issues — normally the vast majority — are not written. Volume therefore scales with
+failures and resolutions, not with input size.
+
+**Open-key lookup.** Rules 2 and 3 need the set of keys with open issues at check time. It is read (not merged) and
+semi-joined to the checked DataFrame on the key columns; the open set is usually small enough to broadcast:
+
+- From the history table: current versions (`__END_AT IS NULL`) with non-empty `failed_fingerprints`.
+- **Plus** keys failing in observations not yet processed by the history table. The history refreshes
+  asynchronously (`TRIGGER ON UPDATE AT MOST EVERY ...`), so a key that failed in the previous run may not be in the
+  history yet; without this, its pass in the next run would be dropped and the issue would never close. Because every
+  processed observation updates its key's current version in place (untracked `run_time`), `max(run_time)` over the
+  history is the processing watermark, and observations with `run_time` above it are unioned in.
+
+On the very first run (no history table yet) the open set is empty and only failures are written.
 
 ### 5.2 Issue history via AUTO CDC (SCD Type 2)
 
@@ -216,7 +238,7 @@ transformation; otherwise these columns are null and tracing is best-effort.
 
 ### 5.7 Retention
 
-Observations hold one record per evaluated row per run. Retention is configurable (default 90 days), enforced by a
+Observations hold one record per failing or resolving row per run (§5.1). Retention is configurable (default 90 days), enforced by a
 vacuum step; tracing via §5.6 works within the retention window. The history table is retained indefinitely.
 
 ## 6. Sink-pattern guidance
@@ -252,20 +274,25 @@ vacuum step; tracing via §5.6 works within the retention window. The history ta
 3. Track warnings by default, or errors only?
 4. `rule_fingerprint` hashes *name*, *criticality*, *function*, *arguments*, *filter*, *for_each_column*: a criticality
    change or rename closes episodes as `RULE_CHANGED`. Acceptable for v1?
-5. Observation volume: emit every evaluated row, or only keys whose failed set may have changed?
+5. Rows that keep failing the same checks are still written every run (keeps `last_seen` / occurrence counts
+   current). Skip them too — only write when the failed set changes — at the cost of losing those fields?
 6. `dataset_id` for DataFrame-only use: required argument, or derived?
 7. Spark Connect: keep schema analysis RPCs out of the observation path.
 8. Dependence on a Beta feature: the inline `FLOW AUTO CDC` form of standalone streaming tables is Beta (DBR 17.3+,
    Preview channel). Acceptable for a beta DQX feature, or wait for GA?
+9. In-pipeline mode (SDP): the open-key lookup reads the history table, which is a target of the same pipeline.
+   Is reading it from the observation flow allowed (no cycle), or does in-pipeline mode need a different approach
+   (e.g. a separate open-keys table, or writing all passes)?
 
 ## 10. Test plan
 
-- **Unit**: observation building (failures, skips, deletes, dataset-level separation, missing `_metadata`);
+- **Unit**: observation building (failures, skips, deletes, dataset-level separation, missing `_metadata`, passes
+  written only for open keys, open-key lookup including observations above the history watermark);
   episode derivation over synthetic version sequences (open, still open, pass, reopen, rule changed / removed,
   delete, skipped); DDL generation and identifier / predicate validation.
 - **Integration**: multi-run end-to-end per sink pattern (append, SCD1, SCD2, overwrite), batch and streaming,
   standalone streaming table and in-pipeline flow, out-of-order data, traceability join.
-- **Perf**: observation append cost vs input size; history refresh vs number of keys.
+- **Perf**: observation append cost and open-key semi-join vs input size and open-issue count; history refresh vs number of keys.
 
 ## 11. Rollout
 
