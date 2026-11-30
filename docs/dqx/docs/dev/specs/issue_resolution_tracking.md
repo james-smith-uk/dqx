@@ -65,29 +65,46 @@ Produced by a pure function from the checked DataFrame (before any valid / quara
 build_issue_observations(
     checked_df,
     keys=["order_id"],
-    dataset_id="main.sales.orders",
-    checks=checks,                      # to resolve rule-set fingerprint and dataset-level checks
+    checks=checks,                      # to separate row-level from dataset-level checks and detect skips
+    open_issues=open_issues_df,         # last known failed set per open key (see open-key lookup below)
     apply_as_deletes="op = 'D'",        # optional
+    sequence_by="updated_at",           # optional
+    trace_source_rows=False,            # optional, see §5.6
 ) -> DataFrame
 ```
 
-| Column | Type | Notes |
-|---|---|---|
-| `dataset_id` | STRING | Input location, or explicit for DataFrame-only use |
-| `run_config_name` | STRING | |
-| *key columns* | as source | Declared primary-key columns, copied as **flat top-level columns** (AUTO CDC `KEYS` takes column names only, not expressions or nested fields). Names that collide with observation columns are rejected at configuration time |
-| `failed_fingerprints` | `ARRAY<STRING>` | Sorted, distinct `rule_fingerprint`s from `_errors` + `_warnings` (row-level checks only) |
-| `skipped_fingerprints` | `ARRAY<STRING>` | Checks skipped in this run — never treated as a pass |
-| `rule_set_fingerprint` | STRING | Detects `RULE_CHANGED` / `RULE_REMOVED` |
-| `run_id`, `run_time` | STRING, TIMESTAMP | Stamped on every observation, including passes |
-| `source_row_id`, `source_row_commit_version` | BIGINT | Delta row tracking (`_metadata.row_id`, `_metadata.row_commit_version`); nullable |
-| `source_file_path`, `source_row_index` | STRING, BIGINT | Fallback for non-Delta sources; nullable |
-| `is_delete` | BOOLEAN | From `apply_as_deletes` |
+The observations table is kept **minimal**. Anything constant for a run, or already recorded elsewhere, is not
+repeated:
+
+| Column | Type | When | Notes |
+|---|---|---|---|
+| *key columns* | as source | always | Declared primary-key columns, copied as **flat top-level columns** (AUTO CDC `KEYS` takes column names only). Names that collide with observation columns are rejected at configuration time |
+| `failed_fingerprints` | `ARRAY<STRING>` | always | Sorted, distinct `rule_fingerprint`s of failing row-level checks — the tracked attribute. Not taken from the user's sink: SCD1 / overwrite sinks lose it, and `get_valid` drops result columns |
+| `run_id` | STRING | always | Join key to the summary metrics table and to the results |
+| `run_time` | TIMESTAMP | always | `SEQUENCE BY` and episode `valid_from` / `valid_to` need it as a source column |
+| `is_delete` | BOOLEAN | if `apply_as_deletes` is set | Required by AUTO CDC `APPLY AS DELETE WHEN` |
+| *sequence_by column* | as source | if `sequence_by` is set | Orders several records for one key within a run |
+| `source_row_id`, `source_row_commit_version` / `source_file_path`, `source_row_index` | BIGINT / STRING, BIGINT | if `trace_source_rows` | Opt-in traceability (§5.6) |
+
+Deliberately **not** stored, because it is derivable:
+
+| Not stored | Source |
+|---|---|
+| Dataset identity | One observations table and one history table **per dataset** (like quarantine); the metrics table also records `input_location` per `run_id` |
+| `run_config_name`, `rule_set_fingerprint`, `checks_location` | Summary metrics table, joined on `run_id` |
+| Skipped checks | Applied *before* writing (carried forward, see below); also visible in `check_metrics` as `checked_count = 0` |
+| Check name, counts, `user_metadata` | `check_metrics` entries (`check_name`, `rule_fingerprint`, ...) in the summary metrics table |
+
+**Requirement:** issue tracking therefore requires a `DQMetricsObserver` and a persisted summary metrics table
+(`metrics_config`), in the same way that actions already require an observer. Configuration without them is rejected.
+
+Without `sequence_by`, multiple records for one key in a run are collapsed to one: the key fails a check if any of
+its records fails.
 
 **What gets written: changes only.** An observation is written only when a key's failed set **changes** relative to
 its last known failed set (empty for keys with no open issues):
 
-- **Effective failed set** = this run's `failed_fingerprints` ∪ (last known set ∩ `skipped_fingerprints`), so a
+- **Effective failed set** = this run's failing fingerprints ∪ (last known set ∩ checks skipped in this run), so a
   skipped check carries its previous state forward instead of looking like a pass.
 - Write when effective set ≠ last known set. This covers new failures, additional or fewer failing checks, full
   resolution (non-empty → empty), and `RULE_CHANGED` / `RULE_REMOVED` (the old fingerprint drops out of the set).
@@ -123,15 +140,15 @@ CREATE OR REFRESH STREAMING TABLE main.dq.orders_issue_history
   TRIGGER ON UPDATE AT MOST EVERY INTERVAL 5 MINUTES   -- refresh when observations change
 FLOW AUTO CDC
   FROM stream(main.dq.orders_issue_observations)
-  KEYS (dataset_id, order_id)
-  APPLY AS DELETE WHEN is_delete
-  SEQUENCE BY struct(run_time, source_row_commit_version, source_row_id)
+  KEYS (order_id)
+  APPLY AS DELETE WHEN is_delete                      -- only if apply_as_deletes is set
+  SEQUENCE BY struct(run_time, updated_at)            -- just run_time without sequence_by
   COLUMNS * EXCEPT (is_delete)
   TRACK HISTORY ON (failed_fingerprints)
   STORED AS SCD TYPE 2;
 ```
 
-`dataset_id` is part of `KEYS` so one observations table can safely serve several datasets. Confirmed behaviour
+Each dataset has its own observations and history tables, so `KEYS` is just the declared key columns. Confirmed behaviour
 (Databricks docs): `TRACK HISTORY ON` is supported in the inline form; `SEQUENCE BY` accepts a struct, with later
 fields breaking ties; untracked columns are updated in place on the current version. The inline
 `CREATE OR REFRESH STREAMING TABLE ... FLOW AUTO CDC` form is currently **Beta** (DBR 17.3+, Preview pipelines
@@ -151,10 +168,10 @@ the history table that explodes `failed_fingerprints` and diffs consecutive vers
 
 | Column | Notes |
 |---|---|
-| `dataset_id`, *key columns*, `rule_fingerprint`, `check_name`, `criticality` | Check metadata resolved from checks storage via fingerprint |
+| *key columns*, `rule_fingerprint`, `check_name` | Check name from `check_metrics` in the summary metrics table, joined on `run_id` + `rule_fingerprint` |
 | `valid_from`, `valid_to`, `is_current` | Episode interval; `valid_to` null while open |
 | `opened_run_id`, `resolved_run_id` | |
-| `resolution_reason` | `PASSED` (key evaluated, check not skipped, not failing); `ROW_DELETED`; `RULE_CHANGED` (same check name, new fingerprint); `RULE_REMOVED` (check absent from the closing version's rule set) |
+| `resolution_reason` | `PASSED` (key evaluated, check not skipped, not failing); `ROW_DELETED`; `RULE_CHANGED` (same check name, new fingerprint); `RULE_REMOVED` (check absent from the closing run's rule set). The closing run's rule set comes from the metrics table via `resolved_run_id` |
 
 Skipped checks carry the previous state forward and never close an episode.
 
@@ -162,7 +179,7 @@ Skipped checks carry the previous state forward and never close an episode.
 
 Dataset-level checks (`DQDatasetRule`, e.g. aggregates) can mark every row in a group as failed; tracking them per key
 would open an episode for every row from a single failure. They are tracked at **check grain** instead: a second
-AUTO CDC flow keyed by `(dataset_id, rule_fingerprint)`, fed from the per-check counts already produced by
+AUTO CDC flow keyed by `rule_fingerprint` (per dataset, like the row-level history), fed from the per-check counts already produced by
 `DQMetricsObserver` (`check_metrics`). Row-level and dataset-level fingerprints are therefore never mixed in
 `failed_fingerprints`.
 
@@ -186,7 +203,7 @@ below).
 avoiding a separate serverless pipeline per history table. Inside a pipeline, a flow that reads the AUTO CDC target
 to produce that target's own input is a dependency cycle and is rejected at validation (a batch `spark.read.table`
 read does not avoid it), so the open-key lookup cannot be used there. v2 therefore replaces it with a
-**`transformWithState`** change-detection flow keyed by `(dataset_id, key columns)`:
+**`transformWithState`** change-detection flow keyed by the key columns:
 
 - State per key = last known failed set, applying the §5.1 rules; a record is emitted only when the set changes and
   feeds the in-pipeline AUTO CDC flow.
@@ -228,7 +245,9 @@ history = DQIssueHistory(
         keys=["order_id"],
         observations_location="main.dq.orders_issue_observations",
         history_location="main.dq.orders_issue_history",
-        apply_as_deletes="op = 'D'",
+        apply_as_deletes="op = 'D'",          # optional
+        sequence_by="updated_at",             # optional
+        trace_source_rows=False,              # optional
         observation_retention_days=90,
     ),
 )
@@ -236,7 +255,7 @@ history.get_ddl()                     # generated, validated CREATE OR REFRESH S
 history.create()                      # runs the DDL (spark.sql on serverless, else Statement Execution API)
 history.refresh()                     # optional: REFRESH STREAMING TABLE ... ASYNC
 
-engine = DQEngine(ws, observer=observer, issue_history=history)
+engine = DQEngine(ws, observer=observer, issue_history=history)   # observer + metrics_config required
 # apply_checks*_and_save_in_table appends observations automatically when configured
 ```
 
@@ -245,9 +264,13 @@ Workflow config:
 ```yaml
 run_configs:
   - name: orders
+    metrics_config:                    # required for issue tracking
+      location: main.dq.orders_metrics
     issue_tracking:
       keys: [order_id]
-      apply_as_deletes: "op = 'D'"
+      apply_as_deletes: "op = 'D'"     # optional
+      sequence_by: updated_at          # optional
+      trace_source_rows: false         # optional
       observations_config:
         location: main.dq.orders_issue_observations
       history_location: main.dq.orders_issue_history
@@ -256,8 +279,9 @@ run_configs:
 
 ### 5.6 Traceability to source records
 
-Observations capture Delta row tracking metadata (`_metadata.row_id`, `_metadata.row_commit_version`), falling back
-to `_metadata.file_path` / `_metadata.row_index`. These also form the `SEQUENCE BY` tie-breaker.
+**Opt-in** (`trace_source_rows=True`, off by default). Observations then capture Delta row tracking metadata
+(`_metadata.row_id`, `_metadata.row_commit_version`), falling back to `_metadata.file_path` / `_metadata.row_index`.
+Nothing else in DQX records these, so they are the only columns added purely for tracing.
 
 They are **not** relied on inside the SCD2 table: columns outside `TRACK HISTORY ON` are overwritten in place on the
 current version, so the opening record would be lost. Instead, the episode view joins `__START_AT` / `__END_AT` back
@@ -304,11 +328,10 @@ vacuum step; tracing via §5.6 works within the retention window. The history ta
 3. Track warnings by default, or errors only?
 4. `rule_fingerprint` hashes *name*, *criticality*, *function*, *arguments*, *filter*, *for_each_column*: a criticality
    change or rename closes episodes as `RULE_CHANGED`. Acceptable for v1?
-5. `dataset_id` for DataFrame-only use: required argument, or derived?
-6. Spark Connect: keep schema analysis RPCs out of the observation path.
-7. Dependence on a Beta feature: the inline `FLOW AUTO CDC` form of standalone streaming tables is Beta (DBR 17.3+,
+5. Spark Connect: keep schema analysis RPCs out of the observation path.
+6. Dependence on a Beta feature: the inline `FLOW AUTO CDC` form of standalone streaming tables is Beta (DBR 17.3+,
    Preview channel). Acceptable for a beta DQX feature, or wait for GA?
-8. v2 alternative to `transformWithState`: could an AUTO CDC flow in the same pipeline stream from the table a
+7. v2 alternative to `transformWithState`: could an AUTO CDC flow in the same pipeline stream from the table a
    `foreach_batch_sink` writes? The graph would not see that dependency, so ordering is not guaranteed — unverified.
 
 ## 10. Test plan
