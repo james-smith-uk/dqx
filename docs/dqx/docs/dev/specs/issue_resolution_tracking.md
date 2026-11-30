@@ -101,6 +101,10 @@ Deliberately **not** stored, because it is derivable:
 Without `sequence_by`, multiple records for one key in a run are collapsed to one: the key fails a check if any of
 its records fails.
 
+A streaming query keeps one `run_id` for all micro-batches, so ordering across micro-batches relies on `run_time`
+(set per micro-batch). A fixed `run_time_overwrite` would make every micro-batch tie, so it is rejected for streaming
+runs with issue tracking enabled.
+
 **What gets written: changes only.** An observation is written only when a key's failed set **changes** relative to
 its last known failed set (empty for keys with no open issues):
 
