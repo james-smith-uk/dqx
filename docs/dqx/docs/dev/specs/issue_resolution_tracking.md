@@ -1,0 +1,253 @@
+---
+draft: true
+---
+
+# Spec: Row-Level Issue Resolution Tracking
+
+| | |
+|---|---|
+| **Status** | Draft — open for discussion |
+| **Area** | DQX Core (Studio surface is a follow-up) |
+| **Related** | #1555 (remediation abstraction), summary metrics (`metrics_observer.py`), Lakeflow demos (`demos/dqx_ldp_demo*.py`) |
+
+## 1. Problem
+
+DQX already records, on every run, which rows fail which checks: each `_errors` / `_warnings` item carries the
+check `name`, `rule_fingerprint`, `rule_set_fingerprint`, `run_id`, `run_time` and `skipped`. What it does not
+record is **what happens to an issue afterwards**. Customers want to know, at row level:
+
+- When did this row start failing this check, and when was it resolved?
+- How long do issues stay open (time-to-resolve, age of open issues)?
+- Do resolved issues come back (recurrence)?
+- Was an issue resolved because the data was fixed, the row was deleted, or the rule changed?
+
+Today this requires ad-hoc diffs over quarantine tables, each with its own notion of "the same issue".
+
+## 2. Goals
+
+1. A durable, queryable **issue history** per primary key and check, in SCD Type 2 form
+   (`valid_from` / `valid_to` / `is_current`).
+2. Correct regardless of how the user writes their sink: **append-only, SCD1 upsert, SCD2, or overwrite**.
+3. Distinguish **why** an issue closed (`PASSED`, `ROW_DELETED`, `RULE_CHANGED`, `RULE_REMOVED`).
+4. Trace an issue back to the **exact source record** that opened and resolved it, where the source allows it.
+5. Minimal new code in DQX Core: lean on Databricks **AUTO CDC** for SCD2 maintenance instead of a custom `MERGE`.
+6. Opt-in; no cost for runs that don't enable it.
+
+## 3. Non-goals
+
+- Manual triage (acknowledge / assign / mute).
+- Fixing data — see #1555. Remediated rows simply show up as `PASSED` on the next run.
+- Studio UI (follow-up, `DQX App`).
+
+## 4. Why observe at check time
+
+The obvious alternative is a view / materialized view over the user's sink. It does not work in general, because a
+**pass is not observable after the fact**:
+
+- Clean rows carry no run metadata — `run_time`, `run_id` and `rule_set_fingerprint` exist only inside result items,
+  which are null for passing rows.
+- `get_valid` drops the result columns, and warning-only rows land in **both** the valid and quarantine outputs.
+- A removed rule is indistinguishable from a fix (later rows simply stop failing it).
+- A row outside a check's `filter` looks identical to a passing row.
+- SCD1 and overwrite sinks destroy the failing version altogether.
+
+At check time DQX knows all of it: which keys were evaluated, the run metadata, the rule set, and which checks were
+skipped. So DQX emits an **issue observation** per evaluated row, and history is built from observations. This makes
+the design independent of the sink pattern.
+
+## 5. Design
+
+### 5.1 Issue observations
+
+Produced by a pure function from the checked DataFrame (before any valid / quarantine split):
+
+```python
+build_issue_observations(
+    checked_df,
+    keys=["order_id"],
+    dataset_id="main.sales.orders",
+    checks=checks,                      # to resolve rule-set fingerprint and dataset-level checks
+    apply_as_deletes="op = 'D'",        # optional
+) -> DataFrame
+```
+
+| Column | Type | Notes |
+|---|---|---|
+| `dataset_id` | STRING | Input location, or explicit for DataFrame-only use |
+| `run_config_name` | STRING | |
+| `keys` | STRUCT | Declared primary-key columns |
+| `failed_fingerprints` | `ARRAY<STRING>` | Sorted, distinct `rule_fingerprint`s from `_errors` + `_warnings` (row-level checks only) |
+| `skipped_fingerprints` | `ARRAY<STRING>` | Checks skipped in this run — never treated as a pass |
+| `rule_set_fingerprint` | STRING | Detects `RULE_CHANGED` / `RULE_REMOVED` |
+| `run_id`, `run_time` | STRING, TIMESTAMP | Stamped on every observation, including passes |
+| `source_row_id`, `source_row_commit_version` | BIGINT | Delta row tracking (`_metadata.row_id`, `_metadata.row_commit_version`); nullable |
+| `source_file_path`, `source_row_index` | STRING, BIGINT | Fallback for non-Delta sources; nullable |
+| `is_delete` | BOOLEAN | From `apply_as_deletes` |
+
+If a batch contains several records for one key, all are emitted; ordering is resolved by AUTO CDC's `SEQUENCE BY`.
+
+### 5.2 Issue history via AUTO CDC (SCD Type 2)
+
+Stored grain is **one record per primary key**, with history tracked on `failed_fingerprints` only. A new version
+is created only when a key's set of failed checks changes, so rows that stay clean (or stay failing the same way)
+cost nothing in the history table.
+
+```sql
+CREATE OR REFRESH STREAMING TABLE main.dq.orders_issue_history
+  SCHEDULE EVERY 1 HOUR                       -- optional
+FLOW AUTO CDC
+  FROM stream(main.dq.orders_issue_observations)
+  KEYS (keys)
+  APPLY AS DELETE WHEN is_delete
+  SEQUENCE BY struct(run_time, source_row_commit_version, source_row_id)
+  COLUMNS * EXCEPT (is_delete)
+  TRACK HISTORY ON (failed_fingerprints)      -- verify support in standalone STs (see §9)
+  STORED AS SCD TYPE 2;
+```
+
+What AUTO CDC gives us for free: SCD2 bookkeeping (`__START_AT` / `__END_AT`), out-of-order and late data handling,
+tie-breaking between records for the same key, delete handling, incremental streaming processing, and no custom
+`MERGE` / concurrency code in DQX.
+
+Keys absent from a run produce no observation and therefore no new version — **their issues stay open**. Absence is
+not evidence of resolution.
+
+### 5.3 Per-check episode view
+
+Consumers mostly want one row per (key, check) episode. DQX ships a view (and an equivalent DataFrame function) over
+the history table that explodes `failed_fingerprints` and diffs consecutive versions per key:
+
+| Column | Notes |
+|---|---|
+| `dataset_id`, `keys`, `rule_fingerprint`, `check_name`, `criticality` | Check metadata resolved from checks storage via fingerprint |
+| `valid_from`, `valid_to`, `is_current` | Episode interval; `valid_to` null while open |
+| `opened_run_id`, `resolved_run_id` | |
+| `resolution_reason` | `PASSED` (key evaluated, check not skipped, not failing); `ROW_DELETED`; `RULE_CHANGED` (same check name, new fingerprint); `RULE_REMOVED` (check absent from the closing version's rule set) |
+
+Skipped checks carry the previous state forward and never close an episode.
+
+### 5.4 Dataset-level checks
+
+Dataset-level checks (`DQDatasetRule`, e.g. aggregates) can mark every row in a group as failed; tracking them per key
+would open an episode for every row from a single failure. They are tracked at **check grain** instead: a second
+AUTO CDC flow keyed by `(dataset_id, rule_fingerprint)`, fed from the per-check counts already produced by
+`DQMetricsObserver` (`check_metrics`). Row-level and dataset-level fingerprints are therefore never mixed in
+`failed_fingerprints`.
+
+### 5.5 Deployment modes
+
+| Mode | When | How |
+|---|---|---|
+| **v1 — Standalone streaming table** | Jobs, notebooks, DQX workflows | DQX appends observations to a Delta table (`RunConfig.issue_observations_config`) using the existing append write path. The history table is a Databricks SQL standalone streaming table with inline `FLOW AUTO CDC` (system-managed serverless pipeline). Created by the **DQX installer** per run config (using `RunConfig.warehouse_id`) or the **public API**. |
+| **v1 — Inside the user's SDP pipeline** | User already runs DQX in Lakeflow / SDP | A helper adds the AUTO CDC flow to the user's pipeline, reading the checked stream directly; the observations table is optional. |
+| **v2 — Add flows to a chosen pipeline** | Cost reduction | Users point DQX at an existing pipeline to host the flows, avoiding a separate serverless pipeline per streaming table. |
+
+Public API sketch:
+
+```python
+from databricks.labs.dqx.issues import DQIssueHistory, IssueTrackingConfig
+
+history = DQIssueHistory(
+    ws,
+    config=IssueTrackingConfig(
+        keys=["order_id"],
+        observations_location="main.dq.orders_issue_observations",
+        history_location="main.dq.orders_issue_history",
+        apply_as_deletes="op = 'D'",
+        observation_retention_days=90,
+    ),
+)
+history.create(warehouse_id="...")   # generates + executes validated DDL
+history.refresh()                    # REFRESH STREAMING TABLE
+
+engine = DQEngine(ws, observer=observer, issue_history=history)
+# apply_checks*_and_save_in_table appends observations automatically when configured
+```
+
+Workflow config:
+
+```yaml
+run_configs:
+  - name: orders
+    issue_tracking:
+      keys: [order_id]
+      apply_as_deletes: "op = 'D'"
+      observations_config:
+        location: main.dq.orders_issue_observations
+      history_location: main.dq.orders_issue_history
+      observation_retention_days: 90
+```
+
+### 5.6 Traceability to source records
+
+Observations capture Delta row tracking metadata (`_metadata.row_id`, `_metadata.row_commit_version`), falling back
+to `_metadata.file_path` / `_metadata.row_index`. These also form the `SEQUENCE BY` tie-breaker.
+
+They are **not** relied on inside the SCD2 table: columns outside `TRACK HISTORY ON` are overwritten in place on the
+current version, so the opening record would be lost. Instead, the episode view joins `__START_AT` / `__END_AT` back
+to observations to return the exact source record that opened and resolved each episode.
+
+Constraints: row tracking must be enabled on the source table, and `_metadata` must be selected before any
+transformation; otherwise these columns are null and tracing is best-effort.
+
+### 5.7 Retention
+
+Observations hold one record per evaluated row per run. Retention is configurable (default 90 days), enforced by a
+vacuum step; tracing via §5.6 works within the retention window. The history table is retained indefinitely.
+
+## 6. Sink-pattern guidance
+
+| User's sink | Wiring | Notes |
+|---|---|---|
+| Append-only | Default | A bad record is never fixed in place; an issue resolves when a later record for the same key passes. |
+| SCD1 upsert | Default + `apply_as_deletes` if the feed carries deletes | Incremental batches only touch changed keys; untouched keys stay as they are. |
+| SCD2 | Keys = **business key** (not key + version) | An issue resolves when a newer version of the key passes; late older versions are ordered correctly by `SEQUENCE BY`. |
+| Overwrite / full snapshot | Default | Deleted rows stay open unless a delete signal is provided (snapshot mode is an open question). |
+
+## 7. Alternatives considered
+
+- **View / MV over the sink** — rejected; passes are not observable after the fact (§4).
+- **Custom MERGE tracker in Core** — more code to own (ordering, deletes, concurrency) for what AUTO CDC provides.
+- **Stored grain = key + check** — input becomes rows × checks per run, losing most of AUTO CDC's benefit. Episodes
+  are derived instead (§5.3).
+- **Append-only event log as source of truth** — still needs current state to emit transitions; CDF on the history
+  table provides an event stream if needed.
+
+## 8. Security and privacy
+
+- Key values may be PII: stored only for declared key columns, never logged.
+- Generated DDL uses validated, quoted identifiers; `apply_as_deletes` is validated with `is_sql_query_safe()` and
+  rejected with `UnsafeSqlQueryError` when unsafe.
+- No new dependencies; new code in `src/databricks/labs/dqx/issues/`, with pure observation / episode logic separate
+  from DDL execution.
+
+## 9. Open questions
+
+1. Is `TRACK HISTORY ON` supported for standalone streaming tables with inline `FLOW AUTO CDC`? If not, project only
+   tracked columns into the history table and keep everything else in observations.
+2. AUTO CDC availability outside Databricks (open-source SDP) — affects whether a non-Databricks fallback is needed.
+3. Snapshot mode (absent key → `ROW_MISSING`) and its misconfiguration risk on incremental feeds.
+4. Rows that fall outside a check's `filter`: stay open, or close as `OUT_OF_SCOPE`?
+5. Track warnings by default, or errors only?
+6. `rule_fingerprint` hashes *name*, *criticality*, *function*, *arguments*, *filter*, *for_each_column*: a criticality
+   change or rename closes episodes as `RULE_CHANGED`. Acceptable for v1?
+7. Observation volume: emit every evaluated row, or only keys whose failed set may have changed?
+8. `dataset_id` for DataFrame-only use: required argument, or derived?
+9. Spark Connect: keep schema analysis RPCs out of the observation path.
+
+## 10. Test plan
+
+- **Unit**: observation building (failures, skips, deletes, dataset-level separation, missing `_metadata`);
+  episode derivation over synthetic version sequences (open, still open, pass, reopen, rule changed / removed,
+  delete, skipped); DDL generation and identifier / predicate validation.
+- **Integration**: multi-run end-to-end per sink pattern (append, SCD1, SCD2, overwrite), batch and streaming,
+  standalone streaming table and in-pipeline flow, out-of-order data, traceability join.
+- **Perf**: observation append cost vs input size; history refresh vs number of keys.
+
+## 11. Rollout
+
+1. Spec agreed (this PR).
+2. Observations + standalone streaming table + episode view (v1), installer and API.
+3. In-pipeline helper for SDP users.
+4. Docs guide under `docs/dqx/docs/guide/` tagged beta.
+5. v2: add flows to a user-chosen pipeline. Studio issues view as a separate `DQX App` issue.
