@@ -75,7 +75,7 @@ build_issue_observations(
 |---|---|---|
 | `dataset_id` | STRING | Input location, or explicit for DataFrame-only use |
 | `run_config_name` | STRING | |
-| `keys` | STRUCT | Declared primary-key columns |
+| *key columns* | as source | Declared primary-key columns, copied as **flat top-level columns** (AUTO CDC `KEYS` takes column names only, not expressions or nested fields). Names that collide with observation columns are rejected at configuration time |
 | `failed_fingerprints` | `ARRAY<STRING>` | Sorted, distinct `rule_fingerprint`s from `_errors` + `_warnings` (row-level checks only) |
 | `skipped_fingerprints` | `ARRAY<STRING>` | Checks skipped in this run — never treated as a pass |
 | `rule_set_fingerprint` | STRING | Detects `RULE_CHANGED` / `RULE_REMOVED` |
@@ -94,16 +94,22 @@ cost nothing in the history table.
 
 ```sql
 CREATE OR REFRESH STREAMING TABLE main.dq.orders_issue_history
-  SCHEDULE EVERY 1 HOUR                       -- optional
+  TRIGGER ON UPDATE AT MOST EVERY INTERVAL 5 MINUTES   -- refresh when observations change
 FLOW AUTO CDC
   FROM stream(main.dq.orders_issue_observations)
-  KEYS (keys)
+  KEYS (dataset_id, order_id)
   APPLY AS DELETE WHEN is_delete
   SEQUENCE BY struct(run_time, source_row_commit_version, source_row_id)
   COLUMNS * EXCEPT (is_delete)
-  TRACK HISTORY ON (failed_fingerprints)      -- verify support in standalone STs (see §9)
+  TRACK HISTORY ON (failed_fingerprints)
   STORED AS SCD TYPE 2;
 ```
+
+`dataset_id` is part of `KEYS` so one observations table can safely serve several datasets. Confirmed behaviour
+(Databricks docs): `TRACK HISTORY ON` is supported in the inline form; `SEQUENCE BY` accepts a struct, with later
+fields breaking ties; untracked columns are updated in place on the current version. The inline
+`CREATE OR REFRESH STREAMING TABLE ... FLOW AUTO CDC` form is currently **Beta** (DBR 17.3+, Preview pipelines
+channel) — DQX's feature is tagged beta accordingly.
 
 What AUTO CDC gives us for free: SCD2 bookkeeping (`__START_AT` / `__END_AT`), out-of-order and late data handling,
 tie-breaking between records for the same key, delete handling, incremental streaming processing, and no custom
@@ -119,7 +125,7 @@ the history table that explodes `failed_fingerprints` and diffs consecutive vers
 
 | Column | Notes |
 |---|---|
-| `dataset_id`, `keys`, `rule_fingerprint`, `check_name`, `criticality` | Check metadata resolved from checks storage via fingerprint |
+| `dataset_id`, *key columns*, `rule_fingerprint`, `check_name`, `criticality` | Check metadata resolved from checks storage via fingerprint |
 | `valid_from`, `valid_to`, `is_current` | Episode interval; `valid_to` null while open |
 | `opened_run_id`, `resolved_run_id` | |
 | `resolution_reason` | `PASSED` (key evaluated, check not skipped, not failing); `ROW_DELETED`; `RULE_CHANGED` (same check name, new fingerprint); `RULE_REMOVED` (check absent from the closing version's rule set) |
@@ -142,14 +148,19 @@ AUTO CDC flow keyed by `(dataset_id, rule_fingerprint)`, fed from the per-check 
 | **v1 — Inside the user's SDP pipeline** | User already runs DQX in Lakeflow / SDP | A helper adds the AUTO CDC flow to the user's pipeline, reading the checked stream directly; the observations table is optional. |
 | **v2 — Add flows to a chosen pipeline** | Cost reduction | Users point DQX at an existing pipeline to host the flows, avoiding a separate serverless pipeline per streaming table. |
 
-**Creating and refreshing the standalone streaming table.** `CREATE OR REFRESH STREAMING TABLE` creates the table
-on first execution and refreshes it on every later one, so a single statement covers both:
+**Creating and refreshing the standalone streaming table.** `CREATE OR REFRESH STREAMING TABLE` is idempotent, so
+DQX simply runs it when the history table is first needed:
 
-- **Auto:** after appending observations, the engine runs the statement (optional; the user can instead rely on a
-  `SCHEDULE` clause in the DDL and let DQX only create the table).
-- **Execution path:** `spark.sql` when running on serverless compute or a SQL warehouse; otherwise the SQL Statement
-  Execution API via the injected *WorkspaceClient* and a configured `warehouse_id` (classic clusters cannot create
-  standalone streaming tables).
+- **Refresh is event-driven, not DQX's job.** The DDL uses `TRIGGER ON UPDATE AT MOST EVERY ...`, so the streaming
+  table refreshes itself when observations are appended (minimum interval one minute). Nothing is added to the
+  check run's critical path. Users can override with `SCHEDULE EVERY ...`, or call `refresh()`, which issues
+  `REFRESH STREAMING TABLE ... ASYNC` (plain `REFRESH` blocks until the refresh completes).
+- **Execution path:** `spark.sql` on serverless general compute or a SQL warehouse; otherwise the SQL Statement
+  Execution API via the injected *WorkspaceClient* and a configured `warehouse_id`. Classic clusters cannot create or
+  refresh standalone streaming tables. A table must be refreshed with the same compute type it was created with, so
+  DQX records and reuses the creation path.
+- **Cost:** refreshes run on a system-managed serverless pipeline (not warehouse compute); `AT MOST EVERY` bounds
+  how often that pipeline runs. Usage is visible in `system.billing.usage`.
 - **DIY:** `get_ddl()` returns the generated, validated statement so users can run it from Databricks SQL, a job
   task, or a bundle — DQX does not need to own it.
 - The DQX installer / workflows simply go through the same path; nothing extra is deployed.
@@ -170,7 +181,8 @@ history = DQIssueHistory(
     ),
 )
 history.get_ddl()                     # generated, validated CREATE OR REFRESH STREAMING TABLE statement
-history.create_or_refresh()           # executes it (spark.sql on serverless, else Statement Execution API)
+history.create()                      # runs the DDL (spark.sql on serverless, else Statement Execution API)
+history.refresh()                     # optional: REFRESH STREAMING TABLE ... ASYNC
 
 engine = DQEngine(ws, observer=observer, issue_history=history)
 # apply_checks*_and_save_in_table appends observations automatically when configured
@@ -235,18 +247,16 @@ vacuum step; tracing via §5.6 works within the retention window. The history ta
 
 ## 9. Open questions
 
-1. Is `TRACK HISTORY ON` supported for standalone streaming tables with inline `FLOW AUTO CDC`? If not, project only
-   tracked columns into the history table and keep everything else in observations.
-2. Snapshot mode (absent key → `ROW_MISSING`) and its misconfiguration risk on incremental feeds.
-3. Rows that fall outside a check's `filter`: stay open, or close as `OUT_OF_SCOPE`?
-4. Track warnings by default, or errors only?
-5. `rule_fingerprint` hashes *name*, *criticality*, *function*, *arguments*, *filter*, *for_each_column*: a criticality
+1. Snapshot mode (absent key → `ROW_MISSING`) and its misconfiguration risk on incremental feeds.
+2. Rows that fall outside a check's `filter`: stay open, or close as `OUT_OF_SCOPE`?
+3. Track warnings by default, or errors only?
+4. `rule_fingerprint` hashes *name*, *criticality*, *function*, *arguments*, *filter*, *for_each_column*: a criticality
    change or rename closes episodes as `RULE_CHANGED`. Acceptable for v1?
-6. Observation volume: emit every evaluated row, or only keys whose failed set may have changed?
-7. `dataset_id` for DataFrame-only use: required argument, or derived?
-8. Spark Connect: keep schema analysis RPCs out of the observation path.
-9. Auto refresh after each run: does `CREATE OR REFRESH` block until the refresh completes, and should DQX run it
-   asynchronously (or default to `SCHEDULE`) to keep it off the check run's critical path?
+5. Observation volume: emit every evaluated row, or only keys whose failed set may have changed?
+6. `dataset_id` for DataFrame-only use: required argument, or derived?
+7. Spark Connect: keep schema analysis RPCs out of the observation path.
+8. Dependence on a Beta feature: the inline `FLOW AUTO CDC` form of standalone streaming tables is Beta (DBR 17.3+,
+   Preview channel). Acceptable for a beta DQX feature, or wait for GA?
 
 ## 10. Test plan
 
