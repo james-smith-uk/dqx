@@ -109,8 +109,8 @@ merged) and joined to the checked DataFrame on the key columns; the open set is 
   processed observation sets `run_time` on its key's current version, so `max(run_time)` over the history is the
   processing watermark, and observations with `run_time` above it take precedence.
 
-On the very first run (no history table yet) the open set is empty and only failures are written. This lookup applies
-to the standalone mode; see §5.5 for the in-pipeline mode, where reading the history table is not allowed.
+On the very first run (no history table yet) the open set is empty and only failures are written. The same lookup is used
+for batch runs, streaming `foreachBatch` micro-batches and pipeline `foreach_batch_sink`s (§5.5).
 
 ### 5.2 Issue history via AUTO CDC (SCD Type 2)
 
@@ -168,25 +168,37 @@ AUTO CDC flow keyed by `(dataset_id, rule_fingerprint)`, fed from the per-check 
 
 ### 5.5 Deployment modes
 
-| Mode | When | How |
-|---|---|---|
-| **v1 — Standalone streaming table** | Jobs, notebooks, DQX workflows | DQX appends observations to a Delta table (`RunConfig.issue_observations_config`) using the existing append write path. The history table is a Databricks SQL standalone streaming table with inline `FLOW AUTO CDC` (system-managed serverless pipeline). It is just an idempotent SQL statement, so **no installer step is needed**: DQX runs `CREATE OR REFRESH STREAMING TABLE ...` itself (see below). |
-| **v1 — Inside the user's SDP pipeline** | User already runs DQX in Lakeflow / SDP | A helper adds a change-detection flow and the AUTO CDC flow to the user's pipeline, reading the checked stream directly (see *In-pipeline change detection* below). |
-| **v2 — Add flows to a chosen pipeline** | Cost reduction | Users point DQX at an existing pipeline to host the flows, avoiding a separate serverless pipeline per streaming table. |
+v1 has **one model everywhere**: DQX appends change-only observations (§5.1), and a standalone streaming table
+with inline `FLOW AUTO CDC` builds the history. Only the place where observations are produced differs:
 
-**In-pipeline change detection.** The standalone open-key lookup (§5.1) cannot be used inside a pipeline: a flow
-that reads the AUTO CDC target to produce that target's own input is a dependency cycle, which pipelines reject at
-validation (a batch `spark.read.table` read does not avoid it). Instead, the helper adds a stateful flow using
-**`transformWithState`**, keyed by `(dataset_id, key columns)`:
+| Where DQX runs | How observations are written (v1) |
+|---|---|
+| Batch jobs, notebooks, DQX workflows | Appended at the end of `apply_checks*_and_save_in_table`, or via `build_issue_observations` + append |
+| Structured Streaming | Same code per micro-batch via `foreachBatch` — each micro-batch is a plain batch, so no streaming state is involved |
+| Lakeflow / SDP pipeline | Same code inside a `foreach_batch_sink` (the pattern in `demos/dqx_ldp_demo_foreach_batch.py`). What a sink writes is not a dataset in the pipeline graph, so reading the history table for the open-key lookup is not a cycle |
 
-- State per key = last known failed set. The flow applies the same rules as §5.1 (effective set with skipped checks
-  carried forward) and emits a record only when the set changes; the output streaming table feeds the AUTO CDC flow.
-- State is cleared when a key's set becomes empty or the key is deleted, so state size equals the number of keys
-  with open issues; a TTL is configurable for keys that go quiet.
-- A pipeline full refresh clears both the checkpoints (state) and the history table and reprocesses the source, so
-  they are rebuilt consistently.
-- Requirements: DBR 16.2+ (Python on standard access mode 16.3+), RocksDB state store (default from DBR 17.3 LTS).
-  Use row-based `transformWithState`, not `transformWithStateInPandas`, so real-time mode is not excluded.
+In every case observations go to the table configured by `RunConfig.issue_observations_config`, and the history is
+a **standalone streaming table** backed by a system-managed serverless pipeline. Creating it is a single idempotent
+SQL statement, so **no installer step is needed**: DQX runs `CREATE OR REFRESH STREAMING TABLE ...` itself (see
+below).
+
+**v2 — flows in the user's pipeline (cost reduction).** Move the AUTO CDC flow into a pipeline the user chooses,
+avoiding a separate serverless pipeline per history table. Inside a pipeline, a flow that reads the AUTO CDC target
+to produce that target's own input is a dependency cycle and is rejected at validation (a batch `spark.read.table`
+read does not avoid it), so the open-key lookup cannot be used there. v2 therefore replaces it with a
+**`transformWithState`** change-detection flow keyed by `(dataset_id, key columns)`:
+
+- State per key = last known failed set, applying the §5.1 rules; a record is emitted only when the set changes and
+  feeds the in-pipeline AUTO CDC flow.
+- State is cleared when a key's set becomes empty or the key is deleted (state size = keys with open issues); a TTL
+  is configurable for keys that go quiet.
+- A pipeline full refresh clears both state and history and reprocesses the source, rebuilding them consistently.
+- Requirements: DBR 16.2+ (Python on standard access mode 16.3+), RocksDB state store (default from DBR 17.3 LTS);
+  row-based `transformWithState`, not `transformWithStateInPandas`.
+
+`transformWithState` is deliberately **not** used in v1: it would make DQX's own streaming queries stateful
+(checkpointed state, RocksDB, a higher DBR floor), split batch and streaming into two code paths, and add a failure
+mode where a checkpoint reset loses state while the history survives.
 
 **Creating and refreshing the standalone streaming table.** `CREATE OR REFRESH STREAMING TABLE` is idempotent, so
 DQX simply runs it when the history table is first needed:
@@ -296,8 +308,8 @@ vacuum step; tracing via §5.6 works within the retention window. The history ta
 6. Spark Connect: keep schema analysis RPCs out of the observation path.
 7. Dependence on a Beta feature: the inline `FLOW AUTO CDC` form of standalone streaming tables is Beta (DBR 17.3+,
    Preview channel). Acceptable for a beta DQX feature, or wait for GA?
-8. Streaming `*_and_save_in_table` in standalone mode could use the same `transformWithState` change detection as
-   the in-pipeline mode instead of the per-micro-batch open-key lookup. Worth it in v1, or batch-style lookup only?
+8. v2 alternative to `transformWithState`: could an AUTO CDC flow in the same pipeline stream from the table a
+   `foreach_batch_sink` writes? The graph would not see that dependency, so ordering is not guaranteed — unverified.
 
 ## 10. Test plan
 
@@ -305,15 +317,15 @@ vacuum step; tracing via §5.6 works within the retention window. The history ta
   writes, skipped checks carried forward, open-key lookup including observations above the history watermark);
   episode derivation over synthetic version sequences (open, still open, pass, reopen, rule changed / removed,
   delete, skipped); DDL generation and identifier / predicate validation.
-- **Integration**: multi-run end-to-end per sink pattern (append, SCD1, SCD2, overwrite), batch and streaming,
-  standalone streaming table and in-pipeline flow (including `transformWithState` state after restart and full
-  refresh), out-of-order data, traceability join.
+- **Integration**: multi-run end-to-end per sink pattern (append, SCD1, SCD2, overwrite) across
+  batch, `foreachBatch` streaming and pipeline `foreach_batch_sink`, out-of-order data, traceability join.
+  (v2: in-pipeline `transformWithState` state after restart and full refresh.)
 - **Perf**: observation append cost and open-key semi-join vs input size and open-issue count; history refresh vs number of keys.
 
 ## 11. Rollout
 
 1. Spec agreed (this PR).
 2. Observations + standalone streaming table (created / refreshed by DQX via SQL) + episode view (v1).
-3. In-pipeline helper for SDP users.
+3. Pipeline `foreach_batch_sink` example and docs for SDP users.
 4. Docs guide under `docs/dqx/docs/guide/` tagged beta.
-5. v2: add flows to a user-chosen pipeline. Studio issues view as a separate `DQX App` issue.
+5. v2: AUTO CDC + `transformWithState` flows in a user-chosen pipeline. Studio issues view as a separate `DQX App` issue.
