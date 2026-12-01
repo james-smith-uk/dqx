@@ -227,11 +227,16 @@ DQX simply runs it when the history table is first needed:
 - **Refresh is event-driven, not DQX's job.** The DDL uses `TRIGGER ON UPDATE AT MOST EVERY ...`, so the streaming
   table refreshes itself when observations are appended (minimum interval one minute). Nothing is added to the
   check run's critical path. Users can override with `SCHEDULE EVERY ...`, or call `refresh()`, which issues
-  `REFRESH STREAMING TABLE ... ASYNC` (plain `REFRESH` blocks until the refresh completes).
-- **Execution path:** `spark.sql` on serverless general compute or a SQL warehouse; otherwise the SQL Statement
-  Execution API via the injected *WorkspaceClient* and a configured `warehouse_id`. Classic clusters cannot create or
-  refresh standalone streaming tables. A table must be refreshed with the same compute type it was created with, so
-  DQX records and reuses the creation path.
+  `REFRESH STREAMING TABLE`. On a SQL warehouse it adds `ASYNC` to avoid blocking. Through `spark.sql` on serverless
+  general compute, `ASYNC` is not supported and the refresh is synchronous.
+- **Execution path:** `spark.sql` on serverless general compute (DBR 18.1+, serverless environment 5+), or the SQL
+  Statement Execution API via the injected *WorkspaceClient* and a configured `warehouse_id`. Classic clusters
+  cannot create or refresh standalone streaming tables. A table must be refreshed with the same compute type it was
+  created with, so DQX records and reuses the creation path.
+- **SQL, not the Python decorators:** standalone Python (`@dp.table`) exists, but `dp.create_auto_cdc_flow`,
+  `dp.create_streaming_table` and other flow APIs raise an error outside a pipeline, and decorator-defined tables do
+  not support `REFRESH`, `SCHEDULE` or `TRIGGER ON UPDATE`. The SQL `FLOW AUTO CDC` statement, submitted with
+  `spark.sql()` or the Statement Execution API, is the documented way to create an AUTO CDC table outside a pipeline.
 - **Cost:** refreshes run on a system-managed serverless pipeline (not warehouse compute); `AT MOST EVERY` bounds
   how often that pipeline runs. Usage is visible in `system.billing.usage`.
 - **DIY:** `get_ddl()` returns the generated, validated statement so users can run it from Databricks SQL, a job
@@ -257,7 +262,7 @@ history = DQIssueHistory(
 )
 history.get_ddl()                     # generated, validated CREATE OR REFRESH STREAMING TABLE statement
 history.create()                      # runs the DDL (spark.sql on serverless, else Statement Execution API)
-history.refresh()                     # optional: REFRESH STREAMING TABLE ... ASYNC
+history.refresh()                     # optional: REFRESH STREAMING TABLE (ASYNC on a SQL warehouse)
 
 engine = DQEngine(ws, observer=observer, issue_history=history)   # observer + metrics_config required
 # apply_checks*_and_save_in_table appends observations automatically when configured
