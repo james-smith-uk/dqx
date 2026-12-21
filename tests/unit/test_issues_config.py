@@ -66,6 +66,14 @@ def test_rejects_same_observations_and_history_table(make_issue_tracking_config)
         make_issue_tracking_config(history_location=OBSERVATIONS)
 
 
+@pytest.mark.parametrize("history", ["main.dq.orders_obs", "main.dq.`orders_obs`", "MAIN.DQ.Orders_Obs"])
+def test_rejects_same_table_regardless_of_case_or_backtick_quoting(make_issue_tracking_config, history):
+    with pytest.raises(InvalidConfigError, match="different tables"):
+        make_issue_tracking_config(
+            observations_config=OutputConfig(location="main.dq.Orders_Obs"), history_location=history
+        )
+
+
 def test_accepts_quoted_three_part_history_location(make_issue_tracking_config):
     config = make_issue_tracking_config(history_location="main.dq.`orders history`")
 

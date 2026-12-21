@@ -7,6 +7,7 @@ from pyspark.sql.catalog import Catalog
 from pyspark.sql.types import LongType, StringType, StructField
 
 from databricks.sdk import WorkspaceClient
+from databricks.sdk.errors import DatabricksError
 from databricks.sdk.service.sql import (
     ExecuteStatementRequestOnWaitTimeout,
     ServiceError,
@@ -19,7 +20,7 @@ from databricks.sdk.service.sql import (
 from databricks.labs.dqx.errors import ComputationError, InvalidConfigError
 from databricks.labs.dqx.issues.ddl import build_history_ddl
 from databricks.labs.dqx.issues import history
-from databricks.labs.dqx.issues.history import DQIssueHistory
+from databricks.labs.dqx.issues.history import DQIssueHistory, IssueHistoryBusyError
 
 OBSERVATIONS = "main.dq.orders_observations"
 HISTORY = "main.dq.orders_history"
@@ -37,7 +38,7 @@ BUSY_SPARK_MESSAGE = "[ACTIVE_UPDATE_EXISTS_FOR_PIPELINE] An update is already a
 
 def statement_response(
     state: StatementState,
-    statement_id: str = "stmt-1",
+    statement_id: str | None = "stmt-1",
     error_code: str | None = None,
     error_message: str | None = None,
 ) -> StatementResponse:
@@ -252,32 +253,34 @@ def test_refresh_on_serverless_raises_other_spark_errors(ws, spark, serverless_e
         DQIssueHistory(ws, spark, make_issue_tracking_config()).refresh()
 
 
-def test_create_keeps_existing_definition_when_busy_on_warehouse(ws, spark, make_issue_tracking_config):
+def test_create_on_warehouse_raises_when_busy_even_if_table_exists(ws, spark, make_issue_tracking_config):
     ws.statement_execution.execute_statement.return_value = statement_response(
         StatementState.FAILED, error_message=BUSY_WAREHOUSE_MESSAGE
     )
     spark.catalog.tableExists.return_value = True
 
-    DQIssueHistory(ws, spark, make_issue_tracking_config(warehouse_id=WAREHOUSE_ID)).create()
+    with pytest.raises(IssueHistoryBusyError):
+        DQIssueHistory(ws, spark, make_issue_tracking_config(warehouse_id=WAREHOUSE_ID)).create()
 
 
-def test_create_raises_when_busy_and_history_table_is_missing(ws, spark, make_issue_tracking_config):
+def test_create_on_warehouse_raises_when_busy_and_history_table_is_missing(ws, spark, make_issue_tracking_config):
     ws.statement_execution.execute_statement.return_value = statement_response(
         StatementState.FAILED, error_message=BUSY_WAREHOUSE_MESSAGE
     )
     spark.catalog.tableExists.return_value = False
 
-    with pytest.raises(ComputationError):
+    with pytest.raises(IssueHistoryBusyError):
         DQIssueHistory(ws, spark, make_issue_tracking_config(warehouse_id=WAREHOUSE_ID)).create()
 
 
-def test_create_on_serverless_keeps_existing_definition_when_busy(
+def test_create_on_serverless_raises_when_busy_even_if_table_exists(
     ws, spark, serverless_env, make_issue_tracking_config
 ):
     spark.sql.side_effect = PySparkException(message=BUSY_SPARK_MESSAGE)
     spark.catalog.tableExists.return_value = True
 
-    DQIssueHistory(ws, spark, make_issue_tracking_config()).create()
+    with pytest.raises(IssueHistoryBusyError):
+        DQIssueHistory(ws, spark, make_issue_tracking_config()).create()
 
 
 def test_create_on_serverless_raises_when_busy_and_history_table_is_missing(
@@ -286,5 +289,42 @@ def test_create_on_serverless_raises_when_busy_and_history_table_is_missing(
     spark.sql.side_effect = PySparkException(message=BUSY_SPARK_MESSAGE)
     spark.catalog.tableExists.return_value = False
 
-    with pytest.raises(ComputationError):
+    with pytest.raises(IssueHistoryBusyError):
         DQIssueHistory(ws, spark, make_issue_tracking_config()).create()
+
+
+def test_warehouse_statement_that_never_finishes_is_cancelled(ws, spark, make_issue_tracking_config, monkeypatch):
+    monkeypatch.setattr(history, "STATEMENT_POLL_SECONDS", 0)
+    monkeypatch.setattr(history, "STATEMENT_MAX_POLLS", 2)
+    ws.statement_execution.execute_statement.return_value = statement_response(StatementState.PENDING)
+    ws.statement_execution.get_statement.return_value = statement_response(StatementState.RUNNING)
+
+    with pytest.raises(ComputationError, match="cancelled"):
+        DQIssueHistory(ws, spark, make_issue_tracking_config(warehouse_id=WAREHOUSE_ID)).refresh()
+
+    ws.statement_execution.cancel_execution.assert_called_once_with("stmt-1")
+    assert ws.statement_execution.get_statement.call_count == 2
+
+
+def test_timed_out_statement_still_raises_when_cancel_fails(ws, spark, make_issue_tracking_config, monkeypatch):
+    monkeypatch.setattr(history, "STATEMENT_POLL_SECONDS", 0)
+    monkeypatch.setattr(history, "STATEMENT_MAX_POLLS", 0)
+    ws.statement_execution.execute_statement.return_value = statement_response(StatementState.RUNNING)
+    ws.statement_execution.cancel_execution.side_effect = DatabricksError("cancel refused")
+
+    with pytest.raises(ComputationError, match="cancelled"):
+        DQIssueHistory(ws, spark, make_issue_tracking_config(warehouse_id=WAREHOUSE_ID)).create()
+
+    ws.statement_execution.cancel_execution.assert_called_once_with("stmt-1")
+
+
+def test_warehouse_statement_without_id_is_not_polled_or_cancelled(ws, spark, make_issue_tracking_config):
+    ws.statement_execution.execute_statement.return_value = statement_response(
+        StatementState.RUNNING, statement_id=None
+    )
+
+    with pytest.raises(ComputationError, match="no id"):
+        DQIssueHistory(ws, spark, make_issue_tracking_config(warehouse_id=WAREHOUSE_ID)).create()
+
+    ws.statement_execution.get_statement.assert_not_called()
+    ws.statement_execution.cancel_execution.assert_not_called()

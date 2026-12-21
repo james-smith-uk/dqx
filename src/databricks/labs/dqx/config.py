@@ -19,7 +19,7 @@ from pydantic_core import core_schema
 from databricks.labs.dqx.checks_serializer import SerializerFactory
 from databricks.labs.dqx.errors import InvalidConfigError, InvalidParameterError, UnsafeSqlQueryError
 from databricks.labs.dqx.schema.issue_tracking_schema import OBSERVATION_RESERVED_COLUMNS
-from databricks.labs.dqx.sql_utils import TABLE_NAME_PART, is_sql_query_safe
+from databricks.labs.dqx.sql_utils import TABLE_NAME_PART, is_sql_query_safe, unquote_table_name
 from databricks.labs.dqx.utils import VariableValue
 
 logger = logging.getLogger(__name__)
@@ -239,7 +239,7 @@ class IssueTrackingConfig:
             raise InvalidConfigError(
                 "Issue tracking history_location must be a three-part table name (catalog.schema.table)."
             )
-        if self.observations_config.location == self.history_location:
+        if _same_table(self.observations_config.location, self.history_location):
             raise InvalidConfigError("Issue tracking observations and history must be different tables.")
 
     def _validate_apply_as_deletes(self) -> None:
@@ -259,6 +259,11 @@ class IssueTrackingConfig:
                 "Issue tracking refresh_interval must be a positive count of MINUTES or HOURS, e.g. '5 MINUTES', "
                 f"got {self.refresh_interval!r}."
             )
+
+
+def _same_table(first: str, second: str) -> bool:
+    """Returns whether two table names refer to the same table, ignoring case and backtick quoting."""
+    return unquote_table_name(first).lower() == unquote_table_name(second).lower()
 
 
 # Reserved observation column names, lowercased to match the case-insensitive comparison in IssueTrackingConfig.

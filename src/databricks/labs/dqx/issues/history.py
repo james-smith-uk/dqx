@@ -10,6 +10,7 @@ from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql.types import StructField
 
 from databricks.sdk import WorkspaceClient
+from databricks.sdk.errors import DatabricksError
 from databricks.sdk.service.sql import ExecuteStatementRequestOnWaitTimeout, StatementResponse, StatementState
 
 from databricks.labs.dqx.config import IssueTrackingConfig
@@ -26,7 +27,7 @@ logger = logging.getLogger(__name__)
 # How long the warehouse holds a request before returning a statement id to poll.
 _STATEMENT_WAIT_TIMEOUT = "50s"
 STATEMENT_POLL_SECONDS = 1.0
-_STATEMENT_MAX_POLLS = 1800
+STATEMENT_MAX_POLLS = 1800
 _TERMINAL_STATES = frozenset(
     {StatementState.SUCCEEDED, StatementState.FAILED, StatementState.CANCELED, StatementState.CLOSED}
 )
@@ -34,8 +35,8 @@ _TERMINAL_STATES = frozenset(
 _BUSY_MESSAGE_MARKERS = ("A refresh is already running in the background", "ACTIVE_UPDATE_EXISTS_FOR_PIPELINE")
 
 
-class _TableBusyError(ComputationError):
-    """Raised when the streaming table is already being refreshed, so the statement did not run."""
+class IssueHistoryBusyError(ComputationError):
+    """Raised when the issue history table is already being refreshed, so the statement did not run."""
 
 
 def _is_busy_message(message: str) -> bool:
@@ -67,7 +68,12 @@ class DQIssueHistory:
     *spark.sql* on serverless compute otherwise. Classic compute cannot create standalone streaming tables.
 
     A refresh that finds the table already being refreshed is logged and skipped, because the running refresh
-    picks up the new observations. A create that finds the table busy keeps the existing definition.
+    picks up the new observations. A create that finds the table busy raises *IssueHistoryBusyError*, so the
+    caller can retry once the running refresh has finished.
+
+    The classic-compute check reads only the local process environment. A Spark Connect client (for example
+    Databricks Connect from a laptop) attached to a classic cluster gets the server's error instead. Set
+    *warehouse_id* to avoid it.
 
     Args:
         workspace_client: Workspace client, used for the Statement Execution API and telemetry.
@@ -86,20 +92,25 @@ class DQIssueHistory:
 
     @telemetry_logger("issues", "history_create")
     def create(self) -> None:
-        """Creates the history table, or updates its definition if it already exists."""
-        try:
-            self._execute(build_history_ddl(self.config))
-        except _TableBusyError:
-            if not self.history_exists():
-                raise
-            logger.warning("Issue history table is being refreshed; its existing definition was kept.")
+        """
+        Creates the history table, or updates its definition if it already exists.
+
+        Raises:
+            IssueHistoryBusyError: If the table is already being refreshed. The definition is not changed, and the
+                call can be retried once the running refresh has finished.
+        """
+        self._execute(build_history_ddl(self.config))
 
     @telemetry_logger("issues", "history_refresh")
     def refresh(self) -> None:
-        """Refreshes the history table (*ASYNC* on a SQL warehouse, synchronous through *spark.sql*)."""
+        """
+        Refreshes the history table (*ASYNC* on a SQL warehouse, synchronous through *spark.sql*).
+
+        A refresh that finds the table already being refreshed is logged and skipped, not raised.
+        """
         try:
             self._execute(build_refresh_sql(self.config, run_async=self.config.warehouse_id is not None))
-        except _TableBusyError:
+        except IssueHistoryBusyError:
             logger.warning("Issue history table is already being refreshed; the running refresh will apply the change.")
 
     def history_exists(self) -> bool:
@@ -158,16 +169,19 @@ class DQIssueHistory:
             self.spark.sql(statement)
         except PySparkException as error:
             if _is_busy_message(str(error)):
-                raise _TableBusyError("Issue history table is already being refreshed.") from error
+                raise IssueHistoryBusyError("Issue history table is already being refreshed.") from error
             raise
 
     def _execute_on_warehouse(self, statement: str, warehouse_id: str) -> None:
         """
         Runs a statement through the Statement Execution API and waits until it reaches a terminal state.
 
+        If the statement is still running after *STATEMENT_MAX_POLLS* polls, it is cancelled on a best-effort basis.
+
         Raises:
-            ComputationError: If the statement fails or is cancelled. The message carries only the state and the
-                error code, never the statement text.
+            IssueHistoryBusyError: If the table is already being refreshed.
+            ComputationError: If the statement fails, is cancelled, cannot be polled, or does not finish in time. The
+                message carries no statement text.
         """
         response = self.ws.statement_execution.execute_statement(
             statement=statement,
@@ -178,12 +192,22 @@ class DQIssueHistory:
         statement_id = response.statement_id
         polls = 0
         while not self._is_terminal(response):
-            if polls >= _STATEMENT_MAX_POLLS or statement_id is None:
-                raise ComputationError("Issue tracking statement did not finish on the SQL warehouse in time.")
+            if statement_id is None:
+                raise ComputationError("Issue tracking statement has no id to poll on the SQL warehouse.")
+            if polls >= STATEMENT_MAX_POLLS:
+                self._cancel_best_effort(statement_id)
+                raise ComputationError("Issue tracking statement did not finish in time and was cancelled.")
             time.sleep(STATEMENT_POLL_SECONDS)
             polls += 1
             response = self.ws.statement_execution.get_statement(statement_id)
         self._raise_on_failure(response)
+
+    def _cancel_best_effort(self, statement_id: str) -> None:
+        """Requests cancellation of a warehouse statement. A failed cancellation is logged, not raised."""
+        try:
+            self.ws.statement_execution.cancel_execution(statement_id)
+        except DatabricksError as error:
+            logger.warning(f"Could not cancel issue tracking statement {statement_id}: {type(error).__name__}.")
 
     @staticmethod
     def _is_terminal(response: StatementResponse) -> bool:
@@ -196,7 +220,7 @@ class DQIssueHistory:
         Raises unless the statement succeeded.
 
         Raises:
-            _TableBusyError: If the failure reports that the table is already being refreshed.
+            IssueHistoryBusyError: If the failure reports that the table is already being refreshed.
             ComputationError: For any other failure, with a message that carries no statement text.
         """
         status = response.status
@@ -204,7 +228,7 @@ class DQIssueHistory:
             return
         error = status.error if status is not None else None
         if error is not None and error.message is not None and _is_busy_message(error.message):
-            raise _TableBusyError("Issue history table is already being refreshed.")
+            raise IssueHistoryBusyError("Issue history table is already being refreshed.")
         state = status.state.value if status is not None and status.state is not None else "UNKNOWN"
         error_code = error.error_code.value if error is not None and error.error_code is not None else "NONE"
         raise ComputationError(f"Issue tracking statement ended in state {state} (error code: {error_code}).")
