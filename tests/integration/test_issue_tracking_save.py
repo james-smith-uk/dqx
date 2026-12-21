@@ -19,33 +19,47 @@ from databricks.sdk import WorkspaceClient
 from databricks.labs.pytester.fixtures.baseline import factory
 
 from databricks.labs.dqx.check_funcs import is_in_range, is_not_null
+from databricks.labs.dqx.checks_serializer import deserialize_checks
 from databricks.labs.dqx.config import ExtraParams, InputConfig, IssueTrackingConfig, OutputConfig
 from databricks.labs.dqx.engine import DQEngine
 from databricks.labs.dqx.issues import DQIssueHistory
 from databricks.labs.dqx.metrics_observer import DQMetricsObserver
-from databricks.labs.dqx.rule import DQRowRule
+from databricks.labs.dqx.rule import DQRowRule, DQRule
 
 from tests.constants import TEST_CATALOG
 
 
 INPUT_SCHEMA = "order_id int, name string, amount int"
-NAME_RULE = DQRowRule(name="name_not_null", check_func=is_not_null, column="name")
-AMOUNT_RULE = DQRowRule(
-    name="amount_in_range",
-    check_func=is_in_range,
-    column="amount",
-    check_func_kwargs={"min_limit": 0, "max_limit": 100},
-)
-CHECKS = [NAME_RULE, AMOUNT_RULE]
-NAME_ONLY = [NAME_RULE.rule_fingerprint]
-AMOUNT_ONLY = [AMOUNT_RULE.rule_fingerprint]
-BOTH = sorted([NAME_RULE.rule_fingerprint, AMOUNT_RULE.rule_fingerprint])
+CHECKS: list[DQRule] = [
+    DQRowRule(name="name_not_null", check_func=is_not_null, column="name"),
+    DQRowRule(
+        name="amount_in_range",
+        check_func=is_in_range,
+        column="amount",
+        check_func_kwargs={"min_limit": 0, "max_limit": 100},
+    ),
+]
+# The same two checks as metadata, for the metadata save methods.
+METADATA_CHECKS = [
+    {
+        "criticality": "error",
+        "name": "name_not_null",
+        "check": {"function": "is_not_null", "arguments": {"column": "name"}},
+    },
+    {
+        "criticality": "error",
+        "name": "amount_in_range",
+        "check": {"function": "is_in_range", "arguments": {"column": "amount", "min_limit": 0, "max_limit": 100}},
+    },
+]
 
 RUN_TIMES = [
     datetime(2025, 1, 1, 8, 0, 0, tzinfo=timezone.utc),
     datetime(2025, 1, 1, 9, 0, 0, tzinfo=timezone.utc),
     datetime(2025, 1, 1, 10, 0, 0, tzinfo=timezone.utc),
 ]
+_REFRESH_TIMEOUT_SECONDS = 360
+_REFRESH_INTERVAL_SECONDS = 10
 
 # Input of each run. Run 1 has failing rows, run 2 fixes row 2 and breaks row 1, run 3 is all clean.
 BATCHES = [
@@ -54,17 +68,6 @@ BATCHES = [
     [(1, "a", 10), (2, "b", 10), (3, "c", 50), (4, "d", 20)],
 ]
 
-# Change-only observations per run: (order_id, failed fingerprints). Clean keys and unchanged keys are not written.
-EXPECTED_OBSERVATIONS = [
-    [(2, NAME_ONLY), (3, AMOUNT_ONLY), (4, BOTH)],
-    [(1, NAME_ONLY), (2, [])],
-    [(1, []), (3, []), (4, [])],
-]
-
-
-_REFRESH_ATTEMPTS = 40
-_REFRESH_WAIT_SECONDS = 15
-
 
 def _epoch(run_time: datetime) -> int:
     return int(run_time.timestamp())
@@ -72,40 +75,65 @@ def _epoch(run_time: datetime) -> int:
 
 _T0, _T1, _T2 = (_epoch(run_time) for run_time in RUN_TIMES)
 
-# History after each run: (order_id, failed fingerprints, __START_AT epoch seconds, __END_AT epoch seconds or None).
-# After run 2, keys 3 and 4 keep their run 1 versions: their failed sets did not change, so nothing new was written.
-EXPECTED_HISTORY_BY_RUN = [
-    [
-        (2, NAME_ONLY, _T0, None),
-        (3, AMOUNT_ONLY, _T0, None),
-        (4, BOTH, _T0, None),
-    ],
-    [
-        (1, NAME_ONLY, _T1, None),
-        (2, NAME_ONLY, _T0, _T1),
-        (2, [], _T1, None),
-        (3, AMOUNT_ONLY, _T0, None),
-        (4, BOTH, _T0, None),
-    ],
-    [
-        (1, NAME_ONLY, _T1, _T2),
-        (1, [], _T2, None),
-        (2, NAME_ONLY, _T0, _T1),
-        (2, [], _T1, None),
-        (3, AMOUNT_ONLY, _T0, _T2),
-        (3, [], _T2, None),
-        (4, BOTH, _T0, _T2),
-        (4, [], _T2, None),
-    ],
-]
+
+class _Variant(NamedTuple):
+    """One way of saving the batch: the output sink mode, whether invalid rows are quarantined, and the API used."""
+
+    output_mode: str
+    quarantine: bool
+    by_metadata: bool
 
 
 class _Tables(NamedTuple):
     input: str
     output: str
+    quarantine: str
     observations: str
     metrics: str
     history: str
+
+
+class _Expected(NamedTuple):
+    # Change-only observations per run: (order_id, failed fingerprints).
+    observations: list[list[tuple]]
+    # History after each run: (order_id, failed fingerprints, __START_AT epoch seconds, __END_AT epoch or None).
+    history: list[list[tuple]]
+
+
+def _expected(by_metadata: bool) -> _Expected:
+    """Expected observations and history, keyed by the rule fingerprints of the checks used for the variant."""
+    rules: list[DQRule] = deserialize_checks(METADATA_CHECKS) if by_metadata else CHECKS
+    name_rule, amount_rule = rules[0], rules[1]
+    name_only = [name_rule.rule_fingerprint]
+    amount_only = [amount_rule.rule_fingerprint]
+    both = sorted(name_only + amount_only)
+    observations: list[list[tuple[int, list[str]]]] = [
+        [(2, name_only), (3, amount_only), (4, both)],
+        [(1, name_only), (2, [])],
+        [(1, []), (3, []), (4, [])],
+    ]
+    # After run 2, keys 3 and 4 keep their run 1 versions: their failed sets did not change, so nothing was written.
+    history: list[list[tuple[int, list[str], int, int | None]]] = [
+        [(2, name_only, _T0, None), (3, amount_only, _T0, None), (4, both, _T0, None)],
+        [
+            (1, name_only, _T1, None),
+            (2, name_only, _T0, _T1),
+            (2, [], _T1, None),
+            (3, amount_only, _T0, None),
+            (4, both, _T0, None),
+        ],
+        [
+            (1, name_only, _T1, _T2),
+            (1, [], _T2, None),
+            (2, name_only, _T0, _T1),
+            (2, [], _T1, None),
+            (3, amount_only, _T0, _T2),
+            (3, [], _T2, None),
+            (4, both, _T0, _T2),
+            (4, [], _T2, None),
+        ],
+    ]
+    return _Expected(observations, history)
 
 
 @pytest.fixture
@@ -146,17 +174,32 @@ def _versions(spark: SparkSession, history: str) -> list[tuple[int, list[str], i
 
 
 def _refresh_until(issue_history: DQIssueHistory, spark: SparkSession, history: str, expected: list[tuple]) -> None:
-    """Refreshes the history until it holds the expected versions, repeating refreshes that were skipped as busy."""
-    for _ in range(_REFRESH_ATTEMPTS):
-        if _versions(spark, history) == expected:
-            return
+    """
+    Refreshes the history until it holds the expected versions, repeating refreshes that were skipped as busy.
+
+    Fails with the last versions seen when the expected versions do not show up before the deadline.
+    """
+    deadline = time.monotonic() + _REFRESH_TIMEOUT_SECONDS
+    while True:
         issue_history.refresh()
-        time.sleep(_REFRESH_WAIT_SECONDS)
-    assert _versions(spark, history) == expected
+        versions = _versions(spark, history)
+        if versions == expected:
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                f"Issue history did not reach the expected versions within {_REFRESH_TIMEOUT_SECONDS} seconds. "
+                f"Expected {expected}; last versions seen {versions}."
+            )
+        time.sleep(_REFRESH_INTERVAL_SECONDS)
 
 
 def _save_run(
-    ws: WorkspaceClient, spark: SparkSession, issue_history: DQIssueHistory, tables: _Tables, output_mode: str, run: int
+    ws: WorkspaceClient,
+    spark: SparkSession,
+    issue_history: DQIssueHistory,
+    tables: _Tables,
+    variant: _Variant,
+    run: int,
 ) -> None:
     engine = DQEngine(
         ws,
@@ -168,22 +211,46 @@ def _save_run(
         observer=DQMetricsObserver(name="orders"),
         issue_history=issue_history,
     )
-    engine.apply_checks_and_save_in_table(
-        input_config=InputConfig(location=tables.input),
-        output_config=OutputConfig(location=tables.output, mode=output_mode),
-        metrics_config=OutputConfig(location=tables.metrics),
-        checks=CHECKS,
-    )
+    input_config = InputConfig(location=tables.input)
+    output_config = OutputConfig(location=tables.output, mode=variant.output_mode)
+    metrics_config = OutputConfig(location=tables.metrics)
+    quarantine_config = OutputConfig(location=tables.quarantine) if variant.quarantine else None
+    if variant.by_metadata:
+        engine.apply_checks_by_metadata_and_save_in_table(
+            input_config=input_config,
+            output_config=output_config,
+            quarantine_config=quarantine_config,
+            metrics_config=metrics_config,
+            checks=METADATA_CHECKS,
+        )
+    else:
+        engine.apply_checks_and_save_in_table(
+            input_config=input_config,
+            output_config=output_config,
+            quarantine_config=quarantine_config,
+            metrics_config=metrics_config,
+            checks=CHECKS,
+        )
 
 
-@pytest.mark.parametrize("output_mode", ["append", "overwrite"])
-def test_issue_tracking_multi_run_batch_save(ws, spark, make_schema, make_random, make_history_table, output_mode):
+@pytest.mark.parametrize(
+    "variant",
+    [
+        _Variant(output_mode="append", quarantine=False, by_metadata=False),
+        _Variant(output_mode="overwrite", quarantine=False, by_metadata=True),
+        _Variant(output_mode="append", quarantine=True, by_metadata=True),
+        _Variant(output_mode="overwrite", quarantine=True, by_metadata=False),
+    ],
+    ids=["append-key-api", "overwrite-metadata-api", "quarantine-append-metadata-api", "quarantine-overwrite-key-api"],
+)
+def test_issue_tracking_multi_run_batch_save(ws, spark, make_schema, make_random, make_history_table, variant):
     schema = make_schema(catalog_name=TEST_CATALOG)
     base = f"{TEST_CATALOG}.{schema.name}"
     suffix = make_random(8).lower()
     tables = _Tables(
         input=f"{base}.input_{suffix}",
         output=f"{base}.output_{suffix}",
+        quarantine=f"{base}.quarantine_{suffix}",
         observations=f"{base}.observations_{suffix}",
         metrics=f"{base}.metrics_{suffix}",
         history=make_history_table(location=f"{base}.history_{suffix}"),
@@ -194,15 +261,22 @@ def test_issue_tracking_multi_run_batch_save(ws, spark, make_schema, make_random
         history_location=tables.history,
     )
     issue_history = DQIssueHistory(ws, spark, config)
+    expected = _expected(variant.by_metadata)
 
-    runs = zip(BATCHES, EXPECTED_OBSERVATIONS, EXPECTED_HISTORY_BY_RUN, strict=True)
-    for run, (batch, expected_observations, expected_history) in enumerate(runs, start=1):
+    for run, batch in enumerate(BATCHES, start=1):
         spark.createDataFrame(batch, INPUT_SCHEMA).write.format("delta").mode("overwrite").saveAsTable(tables.input)
 
-        _save_run(ws, spark, issue_history, tables, output_mode, run)
+        _save_run(ws, spark, issue_history, tables, variant, run)
 
-        assert _issue_rows(spark, tables.observations, f"run-{run}") == expected_observations
-        _refresh_until(issue_history, spark, tables.history, expected_history)
+        assert _issue_rows(spark, tables.observations, f"run-{run}") == expected.observations[run - 1]
+        _refresh_until(issue_history, spark, tables.history, expected.history[run - 1])
 
-    expected_output_rows = 4 if output_mode == "overwrite" else 12
+    # Valid rows over the three runs: 12 when appended, and the last run's 4 when overwritten. With quarantine the
+    # output holds only valid rows: 1 + 1 + 4 when appended. The quarantine table is always appended: 3 + 3 + 0 rows.
+    if variant.output_mode == "overwrite":
+        expected_output_rows = 4
+    else:
+        expected_output_rows = 6 if variant.quarantine else 12
     assert spark.table(tables.output).count() == expected_output_rows
+    if variant.quarantine:
+        assert spark.table(tables.quarantine).count() == 6
