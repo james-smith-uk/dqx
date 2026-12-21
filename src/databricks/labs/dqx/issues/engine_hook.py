@@ -132,8 +132,9 @@ def save_issue_observations_micro_batch(
     issues are read, the observations are built and appended, and then the history table is created on first use.
     The run time is the Spark server time of the micro-batch. It is not the run time of the summary metrics row that
     the streaming listener writes for the same micro-batch, which carries the query progress timestamp. Episodes
-    therefore resolve streaming metrics by *run_id* alone: every micro-batch of the query has the same checks, so the
-    rule set is the same for every metrics row of the run. The history is created through *spark.sql*, which is
+    therefore resolve a version's rule set as of its run time: the last metrics row of the *run_id* at or before that
+    time, or the earliest row when there is none. Every micro-batch of the query has the same checks, so the rule set
+    is the same for every metrics row of the run. The history is created through *spark.sql*, which is
     the path for issue tracking without a SQL warehouse. A history table that is busy is logged and skipped, because
     a later micro-batch creates it.
 

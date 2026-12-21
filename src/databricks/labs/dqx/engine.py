@@ -1898,9 +1898,9 @@ class DQEngine(DQEngineBase):
 
         With an *issue_history*, the change-only issue observations are appended per batch. For batch input, the
         observations and the summary metrics row of the run share one *run_time*, so they join on (*run_id*,
-        *run_time*). For streaming input, a
-        separate query appends them per micro-batch with the observations options (which must carry a
-        *checkpointLocation*), so the checkpoint is kept apart from the output and quarantine checkpoints. That query
+        *run_time*). For streaming input, a separate query appends them per micro-batch with the observations options
+        (which must carry a *checkpointLocation*), so the checkpoint is kept apart from the output and quarantine
+        checkpoints. That query
         is named after the observations table. With a continuous trigger it runs in the background and must be
         monitored in *spark.streams*. One-time triggers (*once* or *availableNow*) are awaited, and a failure of the
         query is raised by the save. Streaming issue tracking evaluates the checks in this second query as well, so a
@@ -2066,9 +2066,9 @@ class DQEngine(DQEngineBase):
 
         With an *issue_history*, the change-only issue observations are appended per batch. For batch input, the
         observations and the summary metrics row of the run share one *run_time*, so they join on (*run_id*,
-        *run_time*). For streaming input, a
-        separate query appends them per micro-batch with the observations options (which must carry a
-        *checkpointLocation*), so the checkpoint is kept apart from the output and quarantine checkpoints. That query
+        *run_time*). For streaming input, a separate query appends them per micro-batch with the observations options
+        (which must carry a *checkpointLocation*), so the checkpoint is kept apart from the output and quarantine
+        checkpoints. That query
         is named after the observations table. With a continuous trigger it runs in the background and must be
         monitored in *spark.streams*. One-time triggers (*once* or *availableNow*) are awaited, and a failure of the
         query is raised by the save. Streaming issue tracking evaluates the checks in this second query as well, so a
