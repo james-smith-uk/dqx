@@ -17,7 +17,7 @@ from databricks.labs.dqx.config import IssueTrackingConfig
 from databricks.labs.dqx.errors import ComputationError
 from databricks.labs.dqx.io import save_dataframe_as_table
 from databricks.labs.dqx.issues.ddl import build_history_ddl
-from databricks.labs.dqx.issues.history import DQIssueHistory, IssueHistoryBusyError
+from databricks.labs.dqx.issues.history import DQIssueHistory, IssueHistoryBusyError, is_busy_message
 from databricks.labs.dqx.issues.observations import build_issue_observations
 from databricks.labs.dqx.issues.open_issues import read_open_issues
 from databricks.labs.dqx.rule import DQRule
@@ -27,10 +27,6 @@ from databricks.labs.dqx.telemetry import log_telemetry
 from databricks.labs.dqx.utils import table_exists
 
 logger = logging.getLogger(__name__)
-
-# Messages of a history statement that finds the table already being refreshed. They match the ones that
-# *DQIssueHistory* recognises in issues/history.py.
-_HISTORY_BUSY_MARKERS = ("A refresh is already running in the background", "ACTIVE_UPDATE_EXISTS_FOR_PIPELINE")
 
 
 def save_issue_observations(
@@ -191,6 +187,6 @@ def _create_history_on_spark(spark: SparkSession, config: IssueTrackingConfig) -
     try:
         spark.sql(build_history_ddl(config))
     except PySparkException as error:
-        if not any(marker in str(error) for marker in _HISTORY_BUSY_MARKERS):
+        if not is_busy_message(str(error)):
             raise
         logger.warning("Issue history table is busy; a later micro-batch creates it.")
