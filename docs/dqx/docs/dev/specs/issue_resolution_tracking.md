@@ -64,12 +64,12 @@ Produced by a pure function from the checked DataFrame (before any valid / quara
 ```python
 build_issue_observations(
     checked_df,
-    keys=["order_id"],
-    checks=checks,                      # to separate row-level from dataset-level checks and detect skips
-    open_issues=open_issues_df,         # last known failed set per open key (see open-key lookup below)
-    apply_as_deletes="op = 'D'",        # optional
-    sequence_by="updated_at",           # optional
-    trace_source_rows=False,            # optional, see §5.6
+    config,                             # IssueTrackingConfig: keys, apply_as_deletes, sequence_by, track_warnings, ...
+    checks,                             # to separate row-level from dataset-level checks
+    open_issues_df,                     # last known failed set per open key, from read_open_issues (see open-key lookup below)
+    run_id,
+    run_time,                           # one value per run, from the Spark server clock
+    skipped_fingerprints,               # from apply_checks_and_report_skipped
 ) -> DataFrame
 ```
 
@@ -98,8 +98,13 @@ Deliberately **not** stored, because it is derivable:
 **Requirement:** issue tracking therefore requires a `DQMetricsObserver` and a persisted summary metrics table
 (`metrics_config`), in the same way that actions already require an observer. Configuration without them is rejected.
 
-Without `sequence_by`, multiple records for one key in a run are collapsed to one: the key fails a check if any of
-its records fails.
+**Null keys.** Rows with a null in any key column are dropped from issue tracking. No warning is logged, because
+counting the dropped rows would need an extra action on the DataFrame.
+
+**Without `sequence_by`,** the records of a key in one run are collapsed to one record:
+- the key fails a check if any of its records fails it;
+- a check is carried forward only if none of the key's records evaluated it (the carry sets are intersected);
+- the key is a delete only if all of its records are deletes.
 
 A streaming query keeps one `run_id` for all micro-batches, so ordering across micro-batches relies on `run_time`
 (set per micro-batch). A fixed `run_time_overwrite` would make every micro-batch tie, so it is rejected for streaming
@@ -108,8 +113,9 @@ runs with issue tracking enabled.
 **What gets written: changes only.** An observation is written only when a key's failed set **changes** relative to
 its last known failed set (empty for keys with no open issues):
 
-- **Effective failed set** = this run's failing fingerprints ∪ (last known set ∩ checks skipped in this run), so a
-  skipped check carries its previous state forward instead of looking like a pass.
+- **Effective failed set** = this run's failing fingerprints ∪ (last known set ∩ carried checks). A check is carried
+  for a row when it was skipped in this run, or when its `filter` excludes the row. A carried check keeps its previous
+  state instead of looking like a pass, so a row outside a filter keeps its issue open (open question 2).
 - Write when effective set ≠ last known set. This covers new failures, additional or fewer failing checks, full
   resolution (non-empty → empty), and `RULE_CHANGED` / `RULE_REMOVED` (the old fingerprint drops out of the set).
 - Deletes (`apply_as_deletes`) are written only for keys with open issues.
@@ -127,8 +133,10 @@ merged) and joined to the checked DataFrame on the key columns; the open set is 
 - **Overlaid with** the latest observation per key not yet processed by the history table. The history refreshes
   asynchronously (`TRIGGER ON UPDATE AT MOST EVERY ...`), so a key that failed in the previous run may not be in the
   history yet; without this, its pass in the next run would be dropped and the issue would never close. Every
-  processed observation sets `run_time` on its key's current version, so `max(run_time)` over the history is the
-  processing watermark, and observations with `run_time` above it take precedence.
+  processed observation sets `run_time` on its key's current version. The processing watermark is
+  `greatest(max(run_time), max(__START_AT.run_time), max(__END_AT.run_time))` over the history. The `__END_AT` term is
+  needed because a delete closes a version without updating `run_time`. Observations with `run_time` at or above the
+  watermark take precedence over the history.
 
 On the very first run (no history table yet) the open set is empty and only failures are written. The same lookup is used
 for batch runs, streaming `foreachBatch` micro-batches and pipeline `foreach_batch_sink`s (§5.5).
@@ -143,19 +151,25 @@ cost nothing in the history table.
 CREATE OR REFRESH STREAMING TABLE main.dq.orders_issue_history
   TRIGGER ON UPDATE AT MOST EVERY INTERVAL 5 MINUTES   -- refresh when observations change
 FLOW AUTO CDC
-  FROM stream(main.dq.orders_issue_observations)
+  FROM stream(main.dq.orders_issue_observations) WITH (skipChangeCommits = true)  -- retention deletes must not fail the flow
   KEYS (order_id)
   APPLY AS DELETE WHEN is_delete                      -- only if apply_as_deletes is set
-  SEQUENCE BY struct(run_time, updated_at)            -- just run_time without sequence_by
-  COLUMNS * EXCEPT (is_delete)
+  SEQUENCE BY struct(run_time, updated_at)            -- always a struct; struct(run_time) without sequence_by
+  COLUMNS * EXCEPT (is_delete)                        -- only if apply_as_deletes is set
   TRACK HISTORY ON (failed_fingerprints)
   STORED AS SCD TYPE 2;
 ```
 
 Each dataset has its own observations and history tables, so `KEYS` is just the declared key columns. Confirmed behaviour
 (Databricks docs): `TRACK HISTORY ON` is supported in the inline form; `SEQUENCE BY` accepts a struct, with later
-fields breaking ties; untracked columns are updated in place on the current version. The inline
-`CREATE OR REFRESH STREAMING TABLE ... FLOW AUTO CDC` form is currently **Beta** (DBR 17.3+, Preview pipelines
+fields breaking ties; untracked columns are updated in place on the current version. The platform spike verified these
+version behaviours:
+- A late record creates a historical version; it is not dropped.
+- An observation whose failed set equals the current version's updates that version's `run_id` / `run_time` in place,
+  and creates no new version.
+- A delete closes the current version and leaves no tombstone. The key has no current version until it fails again.
+
+The inline `CREATE OR REFRESH STREAMING TABLE ... FLOW AUTO CDC` form is currently **Beta** (DBR 17.3+, Preview pipelines
 channel) — DQX's feature is tagged beta accordingly.
 
 What AUTO CDC gives us for free: SCD2 bookkeeping (`__START_AT` / `__END_AT`), out-of-order and late data handling,
@@ -181,7 +195,7 @@ Skipped checks carry the previous state forward and never close an episode.
 
 ### 5.4 Dataset-level checks
 
-Dataset-level checks (`DQDatasetRule`, e.g. aggregates) can mark every row in a group as failed; tracking them per key
+*Not implemented yet (planned).* Dataset-level checks (`DQDatasetRule`, e.g. aggregates) can mark every row in a group as failed; tracking them per key
 would open an episode for every row from a single failure. They are tracked at **check grain** instead: a second
 AUTO CDC flow keyed by `rule_fingerprint` (per dataset, like the row-level history), fed from the per-check counts already produced by
 `DQMetricsObserver` (`check_metrics`). Row-level and dataset-level fingerprints are therefore never mixed in
@@ -198,7 +212,8 @@ with inline `FLOW AUTO CDC` builds the history. Only the place where observation
 | Structured Streaming | Same code per micro-batch via `foreachBatch` — each micro-batch is a plain batch, so no streaming state is involved |
 | Lakeflow / SDP pipeline | Same code inside a `foreach_batch_sink` (the pattern in `demos/dqx_ldp_demo_foreach_batch.py`). What a sink writes is not a dataset in the pipeline graph, so reading the history table for the open-key lookup is not a cycle |
 
-In every case observations go to the table configured by `RunConfig.issue_observations_config`, and the history is
+In every case observations go to the table configured by `issue_tracking.observations_config` (see the workflow config
+below), and the history is
 a **standalone streaming table** backed by a system-managed serverless pipeline. Creating it is a single idempotent
 SQL statement, so **no installer step is needed**: DQX runs `CREATE OR REFRESH STREAMING TABLE ...` itself (see
 below).
@@ -231,17 +246,30 @@ DQX simply runs it when the history table is first needed:
   table refreshes itself when observations are appended (minimum interval one minute). Nothing is added to the
   check run's critical path. Users can override with `SCHEDULE EVERY ...`, or call `refresh()`, which issues
   `REFRESH STREAMING TABLE`. On a SQL warehouse it adds `ASYNC` to avoid blocking. Through `spark.sql` on serverless
-  general compute, `ASYNC` is not supported and the refresh is synchronous.
+  general compute, `ASYNC` is not supported and the refresh is synchronous. The measured trigger latency, from an
+  append to the history version, is about 2.5 minutes.
+- **Busy table.** A table that is already being refreshed fails fast. `create()` raises *IssueHistoryBusyError*. The
+  engine's first save treats that as non-fatal and creates the table on a later run. `refresh()` logs the error and
+  skips, because the running refresh applies the new observations.
 - **Execution path:** `spark.sql` on serverless general compute (DBR 18.1+, serverless environment 5+), or the SQL
   Statement Execution API via the injected *WorkspaceClient* and a configured `warehouse_id`. Classic clusters
-  cannot create or refresh standalone streaming tables. A table must be refreshed with the same compute type it was
-  created with, so DQX records and reuses the creation path.
+  cannot create or refresh standalone streaming tables. Either compute type can refresh the table. DQX takes the path
+  from the configuration (`warehouse_id` if set, otherwise `spark.sql`) for both create and refresh.
 - **SQL, not the Python decorators:** standalone Python (`@dp.table`) exists, but `dp.create_auto_cdc_flow`,
   `dp.create_streaming_table` and other flow APIs raise an error outside a pipeline, and decorator-defined tables do
   not support `REFRESH`, `SCHEDULE` or `TRIGGER ON UPDATE`. The SQL `FLOW AUTO CDC` statement, submitted with
   `spark.sql()` or the Statement Execution API, is the documented way to create an AUTO CDC table outside a pipeline.
 - **Cost:** refreshes run on a system-managed serverless pipeline (not warehouse compute); `AT MOST EVERY` bounds
   how often that pipeline runs. Usage is visible in `system.billing.usage`.
+- **Engine behaviour.** Batch saves are implemented; streaming input and `RunConfig.issue_tracking` are not yet.
+  - One *DQIssueHistory* per dataset. An engine with an issue history rejects multi-dataset saves until the workflows
+    work lands.
+  - The observation `run_time` comes from the Spark server clock, once per run.
+  - Without caching (serverless), the checks are evaluated twice. A nondeterministic source can then make the
+    observations differ from the written output.
+  - Concurrent saves of the same dataset are not supported.
+  - A busy first-run create is deferred to the next run.
+  - A public helper to wait for a refresh is not provided yet.
 - **DIY:** `get_ddl()` returns the generated, validated statement so users can run it from Databricks SQL, a job
   task, or a bundle — DQX does not need to own it.
 - The DQX installer / workflows simply go through the same path; nothing extra is deployed.
@@ -249,26 +277,29 @@ DQX simply runs it when the history table is first needed:
 Public API sketch:
 
 ```python
-from databricks.labs.dqx.issues import DQIssueHistory, IssueTrackingConfig
+from databricks.labs.dqx.config import IssueTrackingConfig, OutputConfig
+from databricks.labs.dqx.engine import DQEngine
+from databricks.labs.dqx.issues import DQIssueHistory
+from databricks.labs.dqx.metrics_observer import DQMetricsObserver
 
-history = DQIssueHistory(
-    ws,
-    config=IssueTrackingConfig(
-        keys=["order_id"],
-        observations_location="main.dq.orders_issue_observations",
-        history_location="main.dq.orders_issue_history",
-        apply_as_deletes="op = 'D'",          # optional
-        sequence_by="updated_at",             # optional
-        trace_source_rows=False,              # optional
-        observation_retention_days=90,
-    ),
+config = IssueTrackingConfig(
+    keys=["order_id"],
+    observations_config=OutputConfig(location="main.dq.orders_issue_observations"),  # always append mode
+    history_location="main.dq.orders_issue_history",
+    apply_as_deletes="op = 'D'",          # optional
+    sequence_by="updated_at",             # optional
+    track_warnings=True,                  # default: errors and warnings are tracked
+    observation_retention_days=90,        # validated and stored; retention step not implemented yet
+    refresh_interval="5 MINUTES",
+    warehouse_id=None,                    # optional SQL warehouse; default is spark.sql on serverless
 )
+history = DQIssueHistory(ws, spark, config)
 history.get_ddl()                     # generated, validated CREATE OR REFRESH STREAMING TABLE statement
-history.create()                      # runs the DDL (spark.sql on serverless, else Statement Execution API)
+history.create()                      # needs the observations table; the first save creates it
 history.refresh()                     # optional: REFRESH STREAMING TABLE (ASYNC on a SQL warehouse)
 
-engine = DQEngine(ws, observer=observer, issue_history=history)   # observer + metrics_config required
-# apply_checks*_and_save_in_table appends observations automatically when configured
+engine = DQEngine(ws, spark=spark, observer=DQMetricsObserver(name="orders"), issue_history=history)
+# observer + metrics_config required; apply_checks*_and_save_in_table appends observations automatically
 ```
 
 Workflow config:
@@ -291,7 +322,8 @@ run_configs:
 
 ### 5.6 Traceability to source records
 
-**Opt-in** (`trace_source_rows=True`, off by default). Observations then capture Delta row tracking metadata
+**Opt-in** (`trace_source_rows=True`, off by default; *not implemented yet*, the setting raises
+*InvalidParameterError*). Observations then capture Delta row tracking metadata
 (`_metadata.row_id`, `_metadata.row_commit_version`), falling back to `_metadata.file_path` / `_metadata.row_index`.
 Nothing else in DQX records these, so they are the only columns added purely for tracing.
 
@@ -306,6 +338,8 @@ transformation; otherwise these columns are null and tracing is best-effort.
 
 Observations hold one record per failed-set transition (§5.1). Retention is configurable (default 90 days), enforced by a
 vacuum step; tracing via §5.6 works within the retention window. The history table is retained indefinitely.
+*Not implemented yet:* `observation_retention_days` is validated and stored, but no vacuum step exists. The history
+flow reads observations with `skipChangeCommits` (§5.2), so deletes made by that step will not fail the flow.
 
 ## 6. Sink-pattern guidance
 
@@ -337,7 +371,10 @@ vacuum step; tracing via §5.6 works within the retention window. The history ta
 
 1. Snapshot mode (absent key → `ROW_MISSING`) and its misconfiguration risk on incremental feeds.
 2. Rows that fall outside a check's `filter`: stay open, or close as `OUT_OF_SCOPE`?
+   **Decided: stay open.** The check's previous state is carried forward for that row, as for a skipped check (§5.1).
 3. Track warnings by default, or errors only?
+   **Decided: errors and warnings are both tracked by default.** `track_warnings` (default `True`) restricts tracking
+   to errors.
 4. `rule_fingerprint` hashes *name*, *criticality*, *function*, *arguments*, *filter*, *for_each_column*: a criticality
    change or rename closes episodes as `RULE_CHANGED`. Acceptable for v1?
 5. Spark Connect: keep schema analysis RPCs out of the observation path.
@@ -357,6 +394,7 @@ vacuum step; tracing via §5.6 works within the retention window. The history ta
   batch, `foreachBatch` streaming and pipeline `foreach_batch_sink`, out-of-order data, traceability join.
   (v2: central pipeline with history flows for several datasets, history lagging behind observations, full refresh.)
 - **Perf**: observation append cost and open-key semi-join vs input size and open-issue count; history refresh vs number of keys.
+  Follow-up: each check run aggregates the whole history to get the watermark; bound this.
 
 ## 11. Rollout
 
