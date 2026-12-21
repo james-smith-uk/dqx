@@ -26,13 +26,18 @@ from databricks.labs.dqx.sql_utils import quote_column_name, quote_table_name
 from databricks.labs.dqx.utils import escape_sql_string_literal
 
 # Summary metrics table: the *check_metrics* row of a run carries a JSON array with one entry per check.
+# metrics_observer.py does not define these names as constants, so they are declared here.
 _METRICS_RUN_ID_COLUMN = "run_id"
+_METRICS_RUN_TIME_COLUMN = "run_time"
 _METRICS_NAME_COLUMN = "metric_name"
 _METRICS_VALUE_COLUMN = "metric_value"
 _CHECK_METRICS_METRIC_NAME = "check_metrics"
 _CHECK_METRICS_JSON_SCHEMA = "ARRAY<STRUCT<check_name: STRING, rule_fingerprint: STRING>>"
+_ENTRY_ALIAS = "entry"
 
 # Internal columns. The *_dqx_* prefix keeps them apart from user key columns.
+_VERSION_START_AT = "_dqx_start_at"
+_VERSION_END_AT = "_dqx_end_at"
 _VERSION_START_TIME = "_dqx_start_time"
 _VERSION_END_TIME = "_dqx_end_time"
 _VERSION_INDEX = "_dqx_version_idx"
@@ -41,6 +46,11 @@ _PREVIOUS_INDEX = "_dqx_prev_idx"
 _PREVIOUS_NEXT_RUN_ID = "_dqx_prev_next_run_id"
 _NEW_EPISODE = "_dqx_new_episode"
 _EPISODE_NO = "_dqx_episode_no"
+_LATEST_CHECK_NAME = "_dqx_latest_check_name"
+_OPENED_CHECK_NAME = "_dqx_opened_check_name"
+_CLOSING_RUN_ID = "_dqx_closing_run_id"
+_CLOSING_FINGERPRINT = "_dqx_closing_fingerprint"
+_CLOSING_CHECK_NAME = "_dqx_closing_check_name"
 _FINGERPRINT_IN_CLOSING_RUN = "_dqx_fp_in_closing_run"
 _NAME_IN_CLOSING_RUN = "_dqx_name_in_closing_run"
 
@@ -62,22 +72,26 @@ def build_issue_episodes(history_df: DataFrame, metrics_df: DataFrame, config: I
         open).
     """
     keys = list(config.keys)
-    by_key = Window.partitionBy(*keys).orderBy(_VERSION_START_TIME)
+    by_key = Window.partitionBy(*keys).orderBy(_VERSION_START_AT)
 
+    # Versions are ordered by the full __START_AT struct, so versions written in one run with the same run_time
+    # (several sequence_by values) keep their order. A version has a successor only when its __END_AT struct equals
+    # the successor's __START_AT struct. A delete closes a version without a successor, which leaves a gap.
     versions = (
         history_df.select(
             *keys,
             F.col(FAILED_FINGERPRINTS_COLUMN),
             F.col(RUN_ID_COLUMN),
+            F.col(HISTORY_START_AT_COLUMN).alias(_VERSION_START_AT),
+            F.col(HISTORY_END_AT_COLUMN).alias(_VERSION_END_AT),
             F.col(f"{HISTORY_START_AT_COLUMN}.run_time").alias(_VERSION_START_TIME),
             F.col(f"{HISTORY_END_AT_COLUMN}.run_time").alias(_VERSION_END_TIME),
-        ).withColumn(_VERSION_INDEX, F.row_number().over(by_key))
-        # A version has a successor only when it was closed by the successor's start. A delete closes a version
-        # without a successor, so the gap that it leaves is not bridged.
+        )
+        .withColumn(_VERSION_INDEX, F.row_number().over(by_key))
         .withColumn(
             _NEXT_RUN_ID,
             F.when(
-                F.col(_VERSION_END_TIME) == F.lead(_VERSION_START_TIME).over(by_key),
+                F.col(_VERSION_END_AT) == F.lead(_VERSION_START_AT).over(by_key),
                 F.lead(RUN_ID_COLUMN).over(by_key),
             ),
         )
@@ -120,42 +134,68 @@ def build_issue_episodes(history_df: DataFrame, metrics_df: DataFrame, config: I
         F.max_by(_NEXT_RUN_ID, _VERSION_INDEX).alias(EPISODE_RESOLVED_RUN_ID_COLUMN),
     )
 
+    # Check name: the opening run's name for the fingerprint, else the name from the latest run that reports it.
     entries = _check_entries(metrics_df)
-    opened_entries = entries.select(
+    opened_names = entries.select(
         F.col(_METRICS_RUN_ID_COLUMN).alias(EPISODE_OPENED_RUN_ID_COLUMN),
         F.col(EPISODE_RULE_FINGERPRINT_COLUMN),
-        F.col(EPISODE_CHECK_NAME_COLUMN),
+        F.col(EPISODE_CHECK_NAME_COLUMN).alias(_OPENED_CHECK_NAME),
     )
-    closing_fingerprints = entries.select(
-        F.col(_METRICS_RUN_ID_COLUMN).alias(EPISODE_RESOLVED_RUN_ID_COLUMN),
-        F.col(EPISODE_RULE_FINGERPRINT_COLUMN),
-    ).withColumn(_FINGERPRINT_IN_CLOSING_RUN, F.lit(True))
-    closing_check_names = (
-        entries.select(
-            F.col(_METRICS_RUN_ID_COLUMN).alias(EPISODE_RESOLVED_RUN_ID_COLUMN),
-            F.col(EPISODE_CHECK_NAME_COLUMN),
-        )
-        .distinct()
-        .withColumn(_NAME_IN_CLOSING_RUN, F.lit(True))
+    latest_names = entries.groupBy(EPISODE_RULE_FINGERPRINT_COLUMN).agg(
+        F.max_by(
+            EPISODE_CHECK_NAME_COLUMN,
+            F.struct(F.col(_METRICS_RUN_TIME_COLUMN), F.col(_METRICS_RUN_ID_COLUMN)),
+        ).alias(_LATEST_CHECK_NAME)
+    )
+    named = (
+        episodes.join(opened_names, [EPISODE_OPENED_RUN_ID_COLUMN, EPISODE_RULE_FINGERPRINT_COLUMN], "left")
+        .join(latest_names, [EPISODE_RULE_FINGERPRINT_COLUMN], "left")
+        .withColumn(EPISODE_CHECK_NAME_COLUMN, F.coalesce(F.col(_OPENED_CHECK_NAME), F.col(_LATEST_CHECK_NAME)))
+        .drop(_OPENED_CHECK_NAME, _LATEST_CHECK_NAME)
     )
 
-    # Every right-hand side is unique on its join keys, so these left joins do not multiply episodes.
-    joined = (
-        episodes.join(opened_entries, [EPISODE_OPENED_RUN_ID_COLUMN, EPISODE_RULE_FINGERPRINT_COLUMN], "left")
-        .join(closing_fingerprints, [EPISODE_RESOLVED_RUN_ID_COLUMN, EPISODE_RULE_FINGERPRINT_COLUMN], "left")
-        .join(closing_check_names, [EPISODE_RESOLVED_RUN_ID_COLUMN, EPISODE_CHECK_NAME_COLUMN], "left")
+    # One closing-run lookup, joined once. A row matches when the closing run has the fingerprint or the check name.
+    closing = entries.select(
+        F.col(_METRICS_RUN_ID_COLUMN).alias(_CLOSING_RUN_ID),
+        F.col(EPISODE_RULE_FINGERPRINT_COLUMN).alias(_CLOSING_FINGERPRINT),
+        F.col(EPISODE_CHECK_NAME_COLUMN).alias(_CLOSING_CHECK_NAME),
+    )
+    match_condition = (F.col(EPISODE_RESOLVED_RUN_ID_COLUMN) == F.col(_CLOSING_RUN_ID)) & (
+        (F.col(EPISODE_RULE_FINGERPRINT_COLUMN) == F.col(_CLOSING_FINGERPRINT))
+        | (F.col(EPISODE_CHECK_NAME_COLUMN) == F.col(_CLOSING_CHECK_NAME))
+    )
+    judged = (
+        named.join(closing, match_condition, "left")
+        .groupBy(
+            *keys,
+            EPISODE_RULE_FINGERPRINT_COLUMN,
+            _EPISODE_NO,
+            EPISODE_CHECK_NAME_COLUMN,
+            EPISODE_VALID_FROM_COLUMN,
+            EPISODE_VALID_TO_COLUMN,
+            EPISODE_OPENED_RUN_ID_COLUMN,
+            EPISODE_RESOLVED_RUN_ID_COLUMN,
+        )
+        .agg(
+            F.max(F.when(F.col(_CLOSING_FINGERPRINT) == F.col(EPISODE_RULE_FINGERPRINT_COLUMN), 1).otherwise(0)).alias(
+                _FINGERPRINT_IN_CLOSING_RUN
+            ),
+            F.max(F.when(F.col(_CLOSING_CHECK_NAME) == F.col(EPISODE_CHECK_NAME_COLUMN), 1).otherwise(0)).alias(
+                _NAME_IN_CLOSING_RUN
+            ),
+        )
     )
 
     valid_to = F.col(EPISODE_VALID_TO_COLUMN)
     resolution_reason = (
         F.when(valid_to.isNull(), F.lit(None).cast("string"))
         .when(F.col(EPISODE_RESOLVED_RUN_ID_COLUMN).isNull(), F.lit(RESOLUTION_ROW_DELETED))
-        .when(F.col(_FINGERPRINT_IN_CLOSING_RUN).isNotNull(), F.lit(RESOLUTION_PASSED))
-        .when(F.col(_NAME_IN_CLOSING_RUN).isNotNull(), F.lit(RESOLUTION_RULE_CHANGED))
+        .when(F.col(_FINGERPRINT_IN_CLOSING_RUN) == 1, F.lit(RESOLUTION_PASSED))
+        .when(F.col(_NAME_IN_CLOSING_RUN) == 1, F.lit(RESOLUTION_RULE_CHANGED))
         .otherwise(F.lit(RESOLUTION_RULE_REMOVED))
     )
 
-    return joined.select(
+    return judged.select(
         *keys,
         EPISODE_RULE_FINGERPRINT_COLUMN,
         EPISODE_CHECK_NAME_COLUMN,
@@ -176,22 +216,26 @@ def _check_entries(metrics_df: DataFrame) -> DataFrame:
         metrics_df: The summary metrics table in long format.
 
     Returns:
-        Columns *run_id*, *rule_fingerprint* and *check_name*, unique per run and fingerprint.
+        Columns *run_id*, *rule_fingerprint*, *check_name* and *run_time* (the metrics run time), unique per run and
+        fingerprint.
     """
     entries = (
         metrics_df.filter(F.col(_METRICS_NAME_COLUMN) == _CHECK_METRICS_METRIC_NAME)
         .select(
             F.col(_METRICS_RUN_ID_COLUMN),
-            F.explode(F.from_json(F.col(_METRICS_VALUE_COLUMN), _CHECK_METRICS_JSON_SCHEMA)).alias("entry"),
+            F.col(_METRICS_RUN_TIME_COLUMN),
+            F.explode(F.from_json(F.col(_METRICS_VALUE_COLUMN), _CHECK_METRICS_JSON_SCHEMA)).alias(_ENTRY_ALIAS),
         )
         .select(
             F.col(_METRICS_RUN_ID_COLUMN),
-            F.col("entry.check_name").alias(EPISODE_CHECK_NAME_COLUMN),
-            F.col("entry.rule_fingerprint").alias(EPISODE_RULE_FINGERPRINT_COLUMN),
+            F.col(_METRICS_RUN_TIME_COLUMN),
+            F.col(f"{_ENTRY_ALIAS}.check_name").alias(EPISODE_CHECK_NAME_COLUMN),
+            F.col(f"{_ENTRY_ALIAS}.rule_fingerprint").alias(EPISODE_RULE_FINGERPRINT_COLUMN),
         )
     )
     return entries.groupBy(_METRICS_RUN_ID_COLUMN, EPISODE_RULE_FINGERPRINT_COLUMN).agg(
-        F.min(EPISODE_CHECK_NAME_COLUMN).alias(EPISODE_CHECK_NAME_COLUMN)
+        F.min(EPISODE_CHECK_NAME_COLUMN).alias(EPISODE_CHECK_NAME_COLUMN),
+        F.max(_METRICS_RUN_TIME_COLUMN).alias(_METRICS_RUN_TIME_COLUMN),
     )
 
 
@@ -231,9 +275,12 @@ def _episode_view_identifiers(config: IssueTrackingConfig, metrics_location: str
         "metrics": quote_table_name(metrics_location),
         "key_list": key_list,
         "key_list_e": ", ".join(f"e.{key}" for key in keys),
+        "key_list_n": ", ".join(f"n.{key}" for key in keys),
         "partition_by_fingerprint": f"{key_list}, {fingerprint}",
-        "start_at": f"{quote_column_name(HISTORY_START_AT_COLUMN)}.{quote_column_name('run_time')}",
-        "end_at": f"{quote_column_name(HISTORY_END_AT_COLUMN)}.{quote_column_name('run_time')}",
+        "raw_start_at": quote_column_name(HISTORY_START_AT_COLUMN),
+        "raw_end_at": quote_column_name(HISTORY_END_AT_COLUMN),
+        "raw_start_time": f"{quote_column_name(HISTORY_START_AT_COLUMN)}.{quote_column_name('run_time')}",
+        "raw_end_time": f"{quote_column_name(HISTORY_END_AT_COLUMN)}.{quote_column_name('run_time')}",
         "check_metrics_literal": f"'{escape_sql_string_literal(_CHECK_METRICS_METRIC_NAME)}'",
         "json_schema_literal": f"'{escape_sql_string_literal(_CHECK_METRICS_JSON_SCHEMA)}'",
         "resolution_row_deleted": f"'{RESOLUTION_ROW_DELETED}'",
@@ -241,8 +288,12 @@ def _episode_view_identifiers(config: IssueTrackingConfig, metrics_location: str
         "resolution_rule_changed": f"'{RESOLUTION_RULE_CHANGED}'",
         "resolution_rule_removed": f"'{RESOLUTION_RULE_REMOVED}'",
         "run_id": quote_column_name(RUN_ID_COLUMN),
+        "run_time": quote_column_name(_METRICS_RUN_TIME_COLUMN),
         "fingerprint": fingerprint,
         "check_name": quote_column_name(EPISODE_CHECK_NAME_COLUMN),
+        "latest_check_name": quote_column_name(_LATEST_CHECK_NAME),
+        "start_at": quote_column_name(_VERSION_START_AT),
+        "end_at": quote_column_name(_VERSION_END_AT),
         "start_time": quote_column_name(_VERSION_START_TIME),
         "end_time": quote_column_name(_VERSION_END_TIME),
         "version_index": quote_column_name(_VERSION_INDEX),
@@ -257,24 +308,27 @@ def _episode_view_identifiers(config: IssueTrackingConfig, metrics_location: str
         "valid_to": quote_column_name(EPISODE_VALID_TO_COLUMN),
         "is_current": quote_column_name(EPISODE_IS_CURRENT_COLUMN),
         "resolution_reason": quote_column_name(EPISODE_RESOLUTION_REASON_COLUMN),
+        "fp_in_closing": quote_column_name(_FINGERPRINT_IN_CLOSING_RUN),
+        "name_in_closing": quote_column_name(_NAME_IN_CLOSING_RUN),
         "failed": quote_column_name(FAILED_FINGERPRINTS_COLUMN),
         "metric_name": quote_column_name(_METRICS_NAME_COLUMN),
         "metric_value": quote_column_name(_METRICS_VALUE_COLUMN),
-        "entry": quote_column_name("entry"),
+        "entry": quote_column_name(_ENTRY_ALIAS),
     }
 
 
 # Episode view SQL, equivalent to build_issue_episodes. Placeholders are filled by _episode_view_identifiers.
 _EPISODE_VIEW_TEMPLATE = """CREATE OR REPLACE VIEW {view} AS
 WITH versions AS (
-  SELECT {key_list}, {failed}, {run_id}, {start_at} AS {start_time}, {end_at} AS {end_time}
+  SELECT {key_list}, {failed}, {run_id}, {raw_start_at} AS {start_at}, {raw_end_at} AS {end_at},
+    {raw_start_time} AS {start_time}, {raw_end_time} AS {end_time}
   FROM {history}
 ),
 ordered AS (
   SELECT *,
-    row_number() OVER (PARTITION BY {key_list} ORDER BY {start_time}) AS {version_index},
-    CASE WHEN {end_time} = lead({start_time}) OVER (PARTITION BY {key_list} ORDER BY {start_time})
-      THEN lead({run_id}) OVER (PARTITION BY {key_list} ORDER BY {start_time}) END AS {next_run_id}
+    row_number() OVER (PARTITION BY {key_list} ORDER BY {start_at}) AS {version_index},
+    CASE WHEN {end_at} = lead({start_at}) OVER (PARTITION BY {key_list} ORDER BY {start_at})
+      THEN lead({run_id}) OVER (PARTITION BY {key_list} ORDER BY {start_at}) END AS {next_run_id}
   FROM versions
 ),
 present AS (
@@ -301,7 +355,7 @@ islands AS (
   FROM with_gaps
 ),
 episodes AS (
-  SELECT {key_list}, {fingerprint},
+  SELECT {key_list}, {fingerprint}, {episode_no},
     min_by({start_time}, {version_index}) AS {valid_from},
     min_by({run_id}, {version_index}) AS {opened_run_id},
     max_by({end_time}, {version_index}) AS {valid_to},
@@ -310,27 +364,48 @@ episodes AS (
   GROUP BY {key_list}, {fingerprint}, {episode_no}
 ),
 entries AS (
-  SELECT {run_id}, {entry}.{check_name} AS {check_name}, {entry}.{fingerprint} AS {fingerprint}
+  SELECT {run_id}, {run_time}, {entry}.{check_name} AS {check_name}, {entry}.{fingerprint} AS {fingerprint}
   FROM {metrics}
   LATERAL VIEW explode(from_json({metric_value}, {json_schema_literal})) AS {entry}
   WHERE {metric_name} = {check_metrics_literal}
 ),
 check_entries AS (
-  SELECT {run_id}, {fingerprint}, min({check_name}) AS {check_name}
+  SELECT {run_id}, {fingerprint}, min({check_name}) AS {check_name}, max({run_time}) AS {run_time}
   FROM entries
   GROUP BY {run_id}, {fingerprint}
+),
+latest_names AS (
+  SELECT {fingerprint}, max_by({check_name}, struct({run_time}, {run_id})) AS {latest_check_name}
+  FROM check_entries
+  GROUP BY {fingerprint}
+),
+named AS (
+  SELECT {key_list_e}, e.{fingerprint}, e.{episode_no}, e.{valid_from}, e.{valid_to},
+    e.{opened_run_id}, e.{resolved_run_id},
+    coalesce(o.{check_name}, l.{latest_check_name}) AS {check_name}
+  FROM episodes e
+  LEFT JOIN check_entries o ON o.{run_id} = e.{opened_run_id} AND o.{fingerprint} = e.{fingerprint}
+  LEFT JOIN latest_names l ON l.{fingerprint} = e.{fingerprint}
+),
+judged AS (
+  SELECT {key_list_n}, n.{fingerprint}, n.{valid_from}, n.{valid_to}, n.{opened_run_id}, n.{resolved_run_id},
+    n.{check_name},
+    max(CASE WHEN c.{fingerprint} = n.{fingerprint} THEN 1 ELSE 0 END) AS {fp_in_closing},
+    max(CASE WHEN c.{check_name} = n.{check_name} THEN 1 ELSE 0 END) AS {name_in_closing}
+  FROM named n
+  LEFT JOIN check_entries c
+    ON c.{run_id} = n.{resolved_run_id}
+    AND (c.{fingerprint} = n.{fingerprint} OR c.{check_name} = n.{check_name})
+  GROUP BY {key_list_n}, n.{fingerprint}, n.{episode_no}, n.{valid_from}, n.{valid_to}, n.{opened_run_id},
+    n.{resolved_run_id}, n.{check_name}
 )
-SELECT {key_list_e}, e.{fingerprint}, o.{check_name} AS {check_name},
-  e.{valid_from}, e.{valid_to}, e.{valid_to} IS NULL AS {is_current},
-  e.{opened_run_id}, e.{resolved_run_id},
+SELECT {key_list}, {fingerprint}, {check_name}, {valid_from}, {valid_to}, {valid_to} IS NULL AS {is_current},
+  {opened_run_id}, {resolved_run_id},
   CASE
-    WHEN e.{valid_to} IS NULL THEN NULL
-    WHEN e.{resolved_run_id} IS NULL THEN {resolution_row_deleted}
-    WHEN EXISTS (SELECT 1 FROM check_entries c WHERE c.{run_id} = e.{resolved_run_id}
-      AND c.{fingerprint} = e.{fingerprint}) THEN {resolution_passed}
-    WHEN EXISTS (SELECT 1 FROM check_entries c WHERE c.{run_id} = e.{resolved_run_id}
-      AND c.{check_name} = o.{check_name}) THEN {resolution_rule_changed}
+    WHEN {valid_to} IS NULL THEN NULL
+    WHEN {resolved_run_id} IS NULL THEN {resolution_row_deleted}
+    WHEN {fp_in_closing} = 1 THEN {resolution_passed}
+    WHEN {name_in_closing} = 1 THEN {resolution_rule_changed}
     ELSE {resolution_rule_removed}
   END AS {resolution_reason}
-FROM episodes e
-LEFT JOIN check_entries o ON o.{run_id} = e.{opened_run_id} AND o.{fingerprint} = e.{fingerprint}"""
+FROM judged"""

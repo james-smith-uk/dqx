@@ -6,14 +6,15 @@ from databricks.labs.dqx.issues.episodes import build_episode_view_ddl
 
 EXPECTED_VIEW_DDL = """CREATE OR REPLACE VIEW `main`.`dq`.`orders_issue_episodes` AS
 WITH versions AS (
-  SELECT `order_id`, `failed_fingerprints`, `run_id`, `__START_AT`.`run_time` AS `_dqx_start_time`, `__END_AT`.`run_time` AS `_dqx_end_time`
+  SELECT `order_id`, `failed_fingerprints`, `run_id`, `__START_AT` AS `_dqx_start_at`, `__END_AT` AS `_dqx_end_at`,
+    `__START_AT`.`run_time` AS `_dqx_start_time`, `__END_AT`.`run_time` AS `_dqx_end_time`
   FROM `main`.`dq`.`orders_issue_history`
 ),
 ordered AS (
   SELECT *,
-    row_number() OVER (PARTITION BY `order_id` ORDER BY `_dqx_start_time`) AS `_dqx_version_idx`,
-    CASE WHEN `_dqx_end_time` = lead(`_dqx_start_time`) OVER (PARTITION BY `order_id` ORDER BY `_dqx_start_time`)
-      THEN lead(`run_id`) OVER (PARTITION BY `order_id` ORDER BY `_dqx_start_time`) END AS `_dqx_next_run_id`
+    row_number() OVER (PARTITION BY `order_id` ORDER BY `_dqx_start_at`) AS `_dqx_version_idx`,
+    CASE WHEN `_dqx_end_at` = lead(`_dqx_start_at`) OVER (PARTITION BY `order_id` ORDER BY `_dqx_start_at`)
+      THEN lead(`run_id`) OVER (PARTITION BY `order_id` ORDER BY `_dqx_start_at`) END AS `_dqx_next_run_id`
   FROM versions
 ),
 present AS (
@@ -40,7 +41,7 @@ islands AS (
   FROM with_gaps
 ),
 episodes AS (
-  SELECT `order_id`, `rule_fingerprint`,
+  SELECT `order_id`, `rule_fingerprint`, `_dqx_episode_no`,
     min_by(`_dqx_start_time`, `_dqx_version_idx`) AS `valid_from`,
     min_by(`run_id`, `_dqx_version_idx`) AS `opened_run_id`,
     max_by(`_dqx_end_time`, `_dqx_version_idx`) AS `valid_to`,
@@ -49,30 +50,51 @@ episodes AS (
   GROUP BY `order_id`, `rule_fingerprint`, `_dqx_episode_no`
 ),
 entries AS (
-  SELECT `run_id`, `entry`.`check_name` AS `check_name`, `entry`.`rule_fingerprint` AS `rule_fingerprint`
+  SELECT `run_id`, `run_time`, `entry`.`check_name` AS `check_name`, `entry`.`rule_fingerprint` AS `rule_fingerprint`
   FROM `main`.`dq`.`dq_metrics`
   LATERAL VIEW explode(from_json(`metric_value`, 'ARRAY<STRUCT<check_name: STRING, rule_fingerprint: STRING>>')) AS `entry`
   WHERE `metric_name` = 'check_metrics'
 ),
 check_entries AS (
-  SELECT `run_id`, `rule_fingerprint`, min(`check_name`) AS `check_name`
+  SELECT `run_id`, `rule_fingerprint`, min(`check_name`) AS `check_name`, max(`run_time`) AS `run_time`
   FROM entries
   GROUP BY `run_id`, `rule_fingerprint`
+),
+latest_names AS (
+  SELECT `rule_fingerprint`, max_by(`check_name`, struct(`run_time`, `run_id`)) AS `_dqx_latest_check_name`
+  FROM check_entries
+  GROUP BY `rule_fingerprint`
+),
+named AS (
+  SELECT e.`order_id`, e.`rule_fingerprint`, e.`_dqx_episode_no`, e.`valid_from`, e.`valid_to`,
+    e.`opened_run_id`, e.`resolved_run_id`,
+    coalesce(o.`check_name`, l.`_dqx_latest_check_name`) AS `check_name`
+  FROM episodes e
+  LEFT JOIN check_entries o ON o.`run_id` = e.`opened_run_id` AND o.`rule_fingerprint` = e.`rule_fingerprint`
+  LEFT JOIN latest_names l ON l.`rule_fingerprint` = e.`rule_fingerprint`
+),
+judged AS (
+  SELECT n.`order_id`, n.`rule_fingerprint`, n.`valid_from`, n.`valid_to`, n.`opened_run_id`, n.`resolved_run_id`,
+    n.`check_name`,
+    max(CASE WHEN c.`rule_fingerprint` = n.`rule_fingerprint` THEN 1 ELSE 0 END) AS `_dqx_fp_in_closing_run`,
+    max(CASE WHEN c.`check_name` = n.`check_name` THEN 1 ELSE 0 END) AS `_dqx_name_in_closing_run`
+  FROM named n
+  LEFT JOIN check_entries c
+    ON c.`run_id` = n.`resolved_run_id`
+    AND (c.`rule_fingerprint` = n.`rule_fingerprint` OR c.`check_name` = n.`check_name`)
+  GROUP BY n.`order_id`, n.`rule_fingerprint`, n.`_dqx_episode_no`, n.`valid_from`, n.`valid_to`, n.`opened_run_id`,
+    n.`resolved_run_id`, n.`check_name`
 )
-SELECT e.`order_id`, e.`rule_fingerprint`, o.`check_name` AS `check_name`,
-  e.`valid_from`, e.`valid_to`, e.`valid_to` IS NULL AS `is_current`,
-  e.`opened_run_id`, e.`resolved_run_id`,
+SELECT `order_id`, `rule_fingerprint`, `check_name`, `valid_from`, `valid_to`, `valid_to` IS NULL AS `is_current`,
+  `opened_run_id`, `resolved_run_id`,
   CASE
-    WHEN e.`valid_to` IS NULL THEN NULL
-    WHEN e.`resolved_run_id` IS NULL THEN 'ROW_DELETED'
-    WHEN EXISTS (SELECT 1 FROM check_entries c WHERE c.`run_id` = e.`resolved_run_id`
-      AND c.`rule_fingerprint` = e.`rule_fingerprint`) THEN 'PASSED'
-    WHEN EXISTS (SELECT 1 FROM check_entries c WHERE c.`run_id` = e.`resolved_run_id`
-      AND c.`check_name` = o.`check_name`) THEN 'RULE_CHANGED'
+    WHEN `valid_to` IS NULL THEN NULL
+    WHEN `resolved_run_id` IS NULL THEN 'ROW_DELETED'
+    WHEN `_dqx_fp_in_closing_run` = 1 THEN 'PASSED'
+    WHEN `_dqx_name_in_closing_run` = 1 THEN 'RULE_CHANGED'
     ELSE 'RULE_REMOVED'
   END AS `resolution_reason`
-FROM episodes e
-LEFT JOIN check_entries o ON o.`run_id` = e.`opened_run_id` AND o.`rule_fingerprint` = e.`rule_fingerprint`"""
+FROM judged"""
 
 
 def _config(keys: list[str], history_location: str = "main.dq.orders_issue_history") -> IssueTrackingConfig:
