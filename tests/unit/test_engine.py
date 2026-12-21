@@ -20,7 +20,7 @@ from databricks.labs.dqx.checks_storage import (
     ChecksStorageHandler,
     BaseChecksStorageConfig,
 )
-from databricks.labs.dqx.config import InputConfig, OutputConfig
+from databricks.labs.dqx.config import InputConfig, IssueTrackingConfig, OutputConfig
 from databricks.labs.dqx.base import DQEngineBase
 from databricks.labs.dqx.engine import DQEngine, DQEngineCore
 from databricks.labs.dqx.engine import InvalidCheckError, InvalidParameterError
@@ -551,18 +551,219 @@ def test_save_with_issue_history_requires_metrics_config(mock_workspace_client, 
     "save_method_name",
     ["apply_checks_and_save_in_table", "apply_checks_by_metadata_and_save_in_table"],
 )
-def test_save_with_issue_history_rejects_streaming_input(mock_workspace_client, mock_spark, save_method_name):
-    issue_history = create_autospec(DQIssueHistory, instance=True)
+def test_save_with_issue_history_streaming_requires_checkpoint(mock_workspace_client, mock_spark, save_method_name):
+    issue_history = _real_issue_history(mock_workspace_client, mock_spark)
     engine = DQEngine(mock_workspace_client, mock_spark, observer=DQMetricsObserver(), issue_history=issue_history)
     save_method = getattr(engine, save_method_name)
 
-    with pytest.raises(InvalidParameterError, match="Issue tracking currently supports batch input"):
+    with pytest.raises(InvalidParameterError, match="Streaming issue tracking requires a checkpoint"):
         save_method(
             input_config=InputConfig(location="catalog.schema.input", is_streaming=True),
             output_config=OutputConfig(location="catalog.schema.output"),
             checks=[],
             metrics_config=OutputConfig(location="catalog.schema.metrics"),
         )
+
+
+@pytest.mark.parametrize(
+    "save_method_name",
+    ["apply_checks_and_save_in_table", "apply_checks_by_metadata_and_save_in_table"],
+)
+def test_save_with_issue_history_streaming_rejects_run_time_overwrite(
+    mock_workspace_client, mock_spark, save_method_name
+):
+    issue_history = _real_issue_history(mock_workspace_client, mock_spark, observations_options=_CHECKPOINT_OPTIONS)
+    engine = DQEngine(
+        mock_workspace_client,
+        mock_spark,
+        extra_params=ExtraParams(run_time_overwrite="2025-01-01T08:00:00+00:00"),
+        observer=DQMetricsObserver(),
+        issue_history=issue_history,
+    )
+
+    with pytest.raises(InvalidParameterError, match="run_time_overwrite is not supported for streaming issue tracking"):
+        getattr(engine, save_method_name)(
+            input_config=InputConfig(location="catalog.schema.input", is_streaming=True),
+            output_config=OutputConfig(location="catalog.schema.output"),
+            checks=[],
+            metrics_config=OutputConfig(location="catalog.schema.metrics"),
+        )
+
+
+def _real_issue_history(
+    mock_workspace_client: WorkspaceClient,
+    mock_spark: Mock,
+    *,
+    observations_options: dict[str, str] | None = None,
+    observations_trigger: dict[str, str | bool] | None = None,
+) -> DQIssueHistory:
+    """Builds a real issue history. A warehouse is set so that the classic-compute check is not applied.
+
+    A real object is needed for the streaming tests, because the engine reads the configuration of the history.
+    """
+    config = IssueTrackingConfig(
+        keys=["order_id"],
+        observations_config=OutputConfig(
+            location="catalog.schema.observations",
+            options=observations_options or {},
+            trigger=observations_trigger or {},
+        ),
+        history_location="catalog.schema.history",
+        warehouse_id="warehouse-1",
+    )
+    return DQIssueHistory(mock_workspace_client, mock_spark, config)
+
+
+_CHECKPOINT_OPTIONS = {"checkpointLocation": "/Volumes/catalog/schema/volume/observations"}
+
+
+_SERVER_TIME_MICROS = 1735718400_000_000  # 2025-01-01T08:00:00Z
+
+
+def _streaming_tracked_engine(
+    mock_workspace_client: WorkspaceClient,
+    mock_spark: Mock,
+    monkeypatch,
+    *,
+    observations_options: dict[str, str] | None = None,
+    observations_trigger: dict[str, str | bool] | None = None,
+    run_id: str | None = None,
+) -> tuple[DQEngine, Mock, Mock, Mock, Mock]:
+    """Builds an engine with a real issue history and a streaming checked DataFrame.
+
+    Returns the engine, the checked DataFrame, the observations writer, the observations query and the mock that stands
+    in for *save_issue_observations*. The output query is the return value of the patched *save_dataframe_as_table*.
+    """
+    mock_spark.conf.get.return_value = None
+    mock_spark.range.return_value.select.return_value.first.return_value = [_SERVER_TIME_MICROS]
+    checked_df = Mock(spec=engine_module.DataFrame)
+    checked_df.isStreaming = True
+    observations_writer = Mock(name="observations_writer")
+    observations_writer.trigger.return_value = observations_writer
+    observations_query = Mock(name="observations_query")
+    observations_writer.start.return_value = observations_query
+    checked_df.writeStream.foreachBatch.return_value.options.return_value = observations_writer
+
+    issue_history = _real_issue_history(
+        mock_workspace_client,
+        mock_spark,
+        observations_options=_CHECKPOINT_OPTIONS if observations_options is None else observations_options,
+        observations_trigger=observations_trigger,
+    )
+    extra_params = ExtraParams(run_id_overwrite=run_id) if run_id else ExtraParams()
+    engine = DQEngine(
+        mock_workspace_client,
+        mock_spark,
+        extra_params=extra_params,
+        observer=DQMetricsObserver(),
+        issue_history=issue_history,
+    )
+    monkeypatch.setattr(
+        engine_module.DQEngineCore,
+        "apply_checks_and_report_skipped",
+        Mock(return_value=((checked_df, Mock()), frozenset({"skipped-fp"}))),
+    )
+    monkeypatch.setattr(engine_module, "read_input_data", Mock(return_value=checked_df))
+    monkeypatch.setattr(engine_module, "log_dataframe_telemetry", Mock())
+    output_query = Mock(name="output_query")
+    monkeypatch.setattr(engine_module, "save_dataframe_as_table", Mock(return_value=output_query))
+    monkeypatch.setattr(DQEngine, "get_streaming_metrics_listener", Mock())
+    save_issue_observations = Mock()
+    monkeypatch.setattr(engine_module, "save_issue_observations", save_issue_observations)
+    return engine, checked_df, observations_writer, observations_query, save_issue_observations
+
+
+def _save_streaming(engine: DQEngine, output_config: OutputConfig) -> None:
+    engine.apply_checks_and_save_in_table(
+        input_config=InputConfig(location="catalog.schema.input", is_streaming=True),
+        output_config=output_config,
+        checks=[],
+        metrics_config=OutputConfig(location="catalog.schema.metrics"),
+    )
+
+
+def test_streaming_save_starts_observations_query_with_observation_options(
+    mock_workspace_client, mock_spark, monkeypatch
+):
+    engine, checked_df, writer, _, save_issue_observations = _streaming_tracked_engine(
+        mock_workspace_client, mock_spark, monkeypatch
+    )
+
+    _save_streaming(
+        engine, output_config=OutputConfig(location="catalog.schema.output", trigger={"availableNow": True})
+    )
+
+    checked_df.writeStream.foreachBatch.assert_called_once()
+    checked_df.writeStream.foreachBatch.return_value.options.assert_called_once_with(
+        checkpointLocation="/Volumes/catalog/schema/volume/observations"
+    )
+    writer.start.assert_called_once_with()
+    save_issue_observations.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("observations_trigger", "output_trigger", "expected_trigger"),
+    [
+        ({"processingTime": "10 seconds"}, {"availableNow": True}, {"processingTime": "10 seconds"}),
+        ({}, {"availableNow": True}, {"availableNow": True}),
+        ({}, {}, None),
+    ],
+    ids=["own-trigger-wins", "output-trigger-when-own-empty", "no-trigger-when-both-empty"],
+)
+def test_streaming_observations_query_trigger_is_own_trigger_else_output_trigger(
+    mock_workspace_client, mock_spark, monkeypatch, observations_trigger, output_trigger, expected_trigger
+):
+    engine, _, writer, _, _ = _streaming_tracked_engine(
+        mock_workspace_client, mock_spark, monkeypatch, observations_trigger=observations_trigger
+    )
+
+    _save_streaming(engine, output_config=OutputConfig(location="catalog.schema.output", trigger=output_trigger))
+
+    if expected_trigger is None:
+        writer.trigger.assert_not_called()
+    else:
+        writer.trigger.assert_called_once_with(**expected_trigger)
+
+
+def test_streaming_observations_query_is_awaited_for_one_time_trigger(mock_workspace_client, mock_spark, monkeypatch):
+    engine, _, _, observations_query, _ = _streaming_tracked_engine(
+        mock_workspace_client, mock_spark, monkeypatch, observations_trigger={"availableNow": True}
+    )
+
+    _save_streaming(engine, output_config=OutputConfig(location="catalog.schema.output"))
+
+    observations_query.awaitTermination.assert_called_once_with()
+
+
+def test_streaming_observations_query_is_not_awaited_for_continuous_trigger(
+    mock_workspace_client, mock_spark, monkeypatch
+):
+    engine, _, _, observations_query, _ = _streaming_tracked_engine(
+        mock_workspace_client, mock_spark, monkeypatch, observations_trigger={"processingTime": "10 seconds"}
+    )
+
+    _save_streaming(engine, output_config=OutputConfig(location="catalog.schema.output"))
+
+    observations_query.awaitTermination.assert_not_called()
+
+
+def test_streaming_micro_batch_saves_observations_with_server_time_and_the_run_id(
+    mock_workspace_client, mock_spark, monkeypatch
+):
+    engine, checked_df, _, _, save_issue_observations = _streaming_tracked_engine(
+        mock_workspace_client, mock_spark, monkeypatch, run_id="run-42"
+    )
+    _save_streaming(engine, output_config=OutputConfig(location="catalog.schema.output"))
+    write_micro_batch = checked_df.writeStream.foreachBatch.call_args.args[0]
+    micro_batch = Mock(name="micro_batch")
+
+    write_micro_batch(micro_batch, 7)
+
+    save_issue_observations.assert_called_once()
+    assert save_issue_observations.call_args.args[0] is micro_batch
+    assert save_issue_observations.call_args.kwargs["run_id"] == "run-42"
+    assert save_issue_observations.call_args.kwargs["run_time"] == datetime(2025, 1, 1, 8, tzinfo=timezone.utc)
+    assert save_issue_observations.call_args.args[3] == frozenset({"skipped-fp"})
 
 
 def _issue_tracking_engine(mock_workspace_client, mock_spark, issue_history: DQIssueHistory | None = None) -> DQEngine:
