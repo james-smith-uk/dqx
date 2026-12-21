@@ -17,8 +17,9 @@ from pydantic import (
 from pydantic_core import core_schema
 
 from databricks.labs.dqx.checks_serializer import SerializerFactory
-from databricks.labs.dqx.errors import InvalidConfigError, InvalidParameterError
-from databricks.labs.dqx.sql_utils import TABLE_NAME_PART
+from databricks.labs.dqx.errors import InvalidConfigError, InvalidParameterError, UnsafeSqlQueryError
+from databricks.labs.dqx.schema.issue_tracking_schema import OBSERVATION_RESERVED_COLUMNS
+from databricks.labs.dqx.sql_utils import TABLE_NAME_PART, is_sql_query_safe
 from databricks.labs.dqx.utils import VariableValue
 
 logger = logging.getLogger(__name__)
@@ -183,6 +184,88 @@ class IssueTrackingConfig:
     observation_retention_days: int = 90
     refresh_interval: str = "5 MINUTES"
     warehouse_id: str | None = None
+
+    def __post_init__(self) -> None:
+        """
+        Validates the issue tracking configuration.
+
+        Column names are compared case-insensitively, as Spark resolves them by default. The observations table
+        must use append mode, because observations are only ever appended.
+
+        Raises:
+            InvalidConfigError: If a key, the sequence column, a table location, the observations mode, the
+                refresh interval or the retention period is invalid.
+            UnsafeSqlQueryError: If *apply_as_deletes* is not a safe SQL predicate.
+        """
+        self._validate_keys()
+        self._validate_tables()
+        self._validate_apply_as_deletes()
+        self._validate_refresh_interval()
+        if self.observation_retention_days <= 0:
+            raise InvalidConfigError("Issue tracking observation_retention_days must be greater than zero.")
+
+    def _validate_keys(self) -> None:
+        """Checks the key columns and the sequence column against each other and the reserved names."""
+        if not self.keys:
+            raise InvalidConfigError("Issue tracking requires at least one key column.")
+        for key in self.keys:
+            if not key.strip():
+                raise InvalidConfigError("Issue tracking key column names must not be empty.")
+        lowered_keys = [key.lower() for key in self.keys]
+        if len(set(lowered_keys)) != len(lowered_keys):
+            raise InvalidConfigError(f"Issue tracking key columns must not repeat: {self.keys}.")
+        reserved_keys = sorted(key for key in self.keys if key.lower() in _RESERVED_OBSERVATION_COLUMNS_LOWER)
+        if reserved_keys:
+            raise InvalidConfigError(f"Issue tracking key columns use reserved names: {reserved_keys}.")
+        if self.sequence_by is None:
+            return
+        sequence_lower = self.sequence_by.lower()
+        if sequence_lower in _RESERVED_OBSERVATION_COLUMNS_LOWER:
+            raise InvalidConfigError(f"Issue tracking sequence_by column uses a reserved name: {self.sequence_by}.")
+        if sequence_lower in lowered_keys:
+            raise InvalidConfigError("Issue tracking sequence_by column must not also be a key column.")
+
+    def _validate_tables(self) -> None:
+        """Checks the observations and history table locations and the observations write mode."""
+        if self.observations_config.mode != "append":
+            raise InvalidConfigError(
+                f"Issue tracking observations_config.mode must be 'append', got {self.observations_config.mode!r}."
+            )
+        if not UC_TABLE_PATTERN.match(self.observations_config.location):
+            raise InvalidConfigError(
+                "Issue tracking observations_config.location must be a three-part table name (catalog.schema.table)."
+            )
+        if not UC_TABLE_PATTERN.match(self.history_location):
+            raise InvalidConfigError(
+                "Issue tracking history_location must be a three-part table name (catalog.schema.table)."
+            )
+        if self.observations_config.location == self.history_location:
+            raise InvalidConfigError("Issue tracking observations and history must be different tables.")
+
+    def _validate_apply_as_deletes(self) -> None:
+        """Checks that the delete predicate, if set, is a non-empty and safe SQL predicate."""
+        if self.apply_as_deletes is None:
+            return
+        if not self.apply_as_deletes.strip():
+            raise InvalidConfigError("Issue tracking apply_as_deletes must be a non-empty SQL predicate.")
+        if not is_sql_query_safe(self.apply_as_deletes):
+            raise UnsafeSqlQueryError("Issue tracking apply_as_deletes contains a forbidden SQL keyword.")
+
+    def _validate_refresh_interval(self) -> None:
+        """Checks that the refresh interval is a positive count of MINUTES or HOURS."""
+        interval_match = _REFRESH_INTERVAL_PATTERN.fullmatch(self.refresh_interval)
+        if interval_match is None or int(interval_match.group("amount")) < 1:
+            raise InvalidConfigError(
+                "Issue tracking refresh_interval must be a positive count of MINUTES or HOURS, e.g. '5 MINUTES', "
+                f"got {self.refresh_interval!r}."
+            )
+
+
+# Reserved observation column names, lowercased to match the case-insensitive comparison in IssueTrackingConfig.
+_RESERVED_OBSERVATION_COLUMNS_LOWER = frozenset(name.lower() for name in OBSERVATION_RESERVED_COLUMNS)
+
+# A refresh interval such as "5 MINUTES" or "1 HOUR": a positive count and a MINUTE(S) or HOUR(S) unit.
+_REFRESH_INTERVAL_PATTERN = re.compile(r"(?P<amount>[0-9]+) (?:MINUTE|MINUTES|HOUR|HOURS)")
 
 
 @dataclass

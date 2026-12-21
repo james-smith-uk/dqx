@@ -1,11 +1,62 @@
 """*DQIssueHistory*: creates and refreshes the issue history table and its observations table."""
 
+import logging
+import os
+import time
+from collections.abc import Mapping
+
+from pyspark.errors import PySparkException
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql.types import StructField
 
 from databricks.sdk import WorkspaceClient
+from databricks.sdk.service.sql import ExecuteStatementRequestOnWaitTimeout, StatementResponse, StatementState
 
 from databricks.labs.dqx.config import IssueTrackingConfig
+from databricks.labs.dqx.errors import ComputationError, InvalidConfigError
+from databricks.labs.dqx.io import save_dataframe_as_table
+from databricks.labs.dqx.issues import open_issues
+from databricks.labs.dqx.issues.ddl import build_history_ddl, build_refresh_sql
+from databricks.labs.dqx.schema.issue_tracking_schema import build_observation_schema
+from databricks.labs.dqx.telemetry import telemetry_logger
+from databricks.labs.dqx.utils import table_exists
+
+logger = logging.getLogger(__name__)
+
+# How long the warehouse holds a request before returning a statement id to poll.
+_STATEMENT_WAIT_TIMEOUT = "50s"
+_STATEMENT_POLL_SECONDS = 1.0
+_STATEMENT_MAX_POLLS = 1800
+_TERMINAL_STATES = frozenset(
+    {StatementState.SUCCEEDED, StatementState.FAILED, StatementState.CANCELED, StatementState.CLOSED}
+)
+# Messages returned by a SQL warehouse or spark.sql when the streaming table is already being refreshed.
+_BUSY_MESSAGE_MARKERS = ("A refresh is already running in the background", "ACTIVE_UPDATE_EXISTS_FOR_PIPELINE")
+
+
+class _TableBusyError(ComputationError):
+    """Raised when the streaming table is already being refreshed, so the statement did not run."""
+
+
+def _is_busy_message(message: str) -> bool:
+    """Returns whether an error message reports that the streaming table is already being refreshed."""
+    return any(marker in message for marker in _BUSY_MESSAGE_MARKERS)
+
+
+def is_classic_compute(environ: Mapping[str, str]) -> bool:
+    """
+    Returns whether the environment is a classic cluster, where standalone streaming tables cannot be created.
+
+    Databricks sets *DATABRICKS_RUNTIME_VERSION* on every runtime and *IS_SERVERLESS* on serverless compute only.
+    Outside Databricks neither is set, and the check is not applied.
+
+    Args:
+        environ: The process environment.
+
+    Returns:
+        True if the environment is a classic Databricks cluster, False otherwise.
+    """
+    return "DATABRICKS_RUNTIME_VERSION" in environ and "IS_SERVERLESS" not in environ
 
 
 class DQIssueHistory:
@@ -14,6 +65,9 @@ class DQIssueHistory:
 
     Statements run through the SQL Statement Execution API when *config.warehouse_id* is set, and through
     *spark.sql* on serverless compute otherwise. Classic compute cannot create standalone streaming tables.
+
+    A refresh that finds the table already being refreshed is logged and skipped, because the running refresh
+    picks up the new observations. A create that finds the table busy keeps the existing definition.
 
     Args:
         workspace_client: Workspace client, used for the Statement Execution API and telemetry.
@@ -28,30 +82,129 @@ class DQIssueHistory:
 
     def get_ddl(self) -> str:
         """Returns the generated, validated *CREATE OR REFRESH STREAMING TABLE* statement."""
-        raise NotImplementedError
+        return build_history_ddl(self.config)
 
+    @telemetry_logger("issues", "history_create")
     def create(self) -> None:
         """Creates the history table, or updates its definition if it already exists."""
-        raise NotImplementedError
+        try:
+            self._execute(build_history_ddl(self.config))
+        except _TableBusyError:
+            if not self.history_exists():
+                raise
+            logger.warning("Issue history table is being refreshed; its existing definition was kept.")
 
+    @telemetry_logger("issues", "history_refresh")
     def refresh(self) -> None:
         """Refreshes the history table (*ASYNC* on a SQL warehouse, synchronous through *spark.sql*)."""
-        raise NotImplementedError
+        try:
+            self._execute(build_refresh_sql(self.config, run_async=self.config.warehouse_id is not None))
+        except _TableBusyError:
+            logger.warning("Issue history table is already being refreshed; the running refresh will apply the change.")
 
     def history_exists(self) -> bool:
         """Returns whether the history table exists."""
-        raise NotImplementedError
+        return table_exists(self.spark, self.config.history_location)
 
+    @telemetry_logger("issues", "ensure_observations_table")
     def ensure_observations_table(self, key_fields: list[StructField], sequence_field: StructField | None) -> None:
         """
         Creates the empty observations table if it does not exist.
+
+        The table is created by appending an empty DataFrame, so an existing table is never overwritten.
 
         Args:
             key_fields: Fields of the key columns, as in the checked data.
             sequence_field: Field of the *sequence_by* column, if configured.
         """
-        raise NotImplementedError
+        location = self.config.observations_config.location
+        if table_exists(self.spark, location):
+            return
+        schema = build_observation_schema(
+            key_fields,
+            sequence_field,
+            include_delete=self.config.apply_as_deletes is not None,
+            trace_source_rows=self.config.trace_source_rows,
+        )
+        save_dataframe_as_table(self.spark.createDataFrame([], schema), self.config.observations_config)
 
+    @telemetry_logger("issues", "read_open_issues")
     def read_open_issues(self) -> DataFrame | None:
         """Returns the open-key lookup; see *read_open_issues* in *databricks.labs.dqx.issues.open_issues*."""
-        raise NotImplementedError
+        return open_issues.read_open_issues(self.spark, self.config)
+
+    def _execute(self, statement: str) -> None:
+        """Runs a statement on the configured SQL warehouse, or on serverless compute through *spark.sql*."""
+        if self.config.warehouse_id is not None:
+            self._execute_on_warehouse(statement, self.config.warehouse_id)
+        else:
+            self._execute_on_spark(statement)
+
+    def _execute_on_spark(self, statement: str) -> None:
+        """
+        Runs a statement through *spark.sql*, which is only supported on serverless compute.
+
+        Raises:
+            InvalidConfigError: If the environment is a classic cluster.
+            ComputationError: If the table is already being refreshed.
+            PySparkException: For any other error raised by *spark.sql*.
+        """
+        if is_classic_compute(os.environ):
+            raise InvalidConfigError(
+                "Issue tracking requires serverless compute or a SQL warehouse: set issue_tracking warehouse_id, "
+                "or run on serverless compute. Classic clusters cannot create or refresh streaming tables."
+            )
+        try:
+            self.spark.sql(statement)
+        except PySparkException as error:
+            if _is_busy_message(str(error)):
+                raise _TableBusyError("Issue history table is already being refreshed.") from error
+            raise
+
+    def _execute_on_warehouse(self, statement: str, warehouse_id: str) -> None:
+        """
+        Runs a statement through the Statement Execution API and waits until it reaches a terminal state.
+
+        Raises:
+            ComputationError: If the statement fails or is cancelled. The message carries only the state and the
+                error code, never the statement text.
+        """
+        response = self.ws.statement_execution.execute_statement(
+            statement=statement,
+            warehouse_id=warehouse_id,
+            wait_timeout=_STATEMENT_WAIT_TIMEOUT,
+            on_wait_timeout=ExecuteStatementRequestOnWaitTimeout.CONTINUE,
+        )
+        statement_id = response.statement_id
+        polls = 0
+        while not self._is_terminal(response):
+            if polls >= _STATEMENT_MAX_POLLS or statement_id is None:
+                raise ComputationError("Issue tracking statement did not finish on the SQL warehouse in time.")
+            time.sleep(_STATEMENT_POLL_SECONDS)
+            polls += 1
+            response = self.ws.statement_execution.get_statement(statement_id)
+        self._raise_on_failure(response)
+
+    @staticmethod
+    def _is_terminal(response: StatementResponse) -> bool:
+        """Returns whether the statement has reached a terminal state."""
+        return response.status is not None and response.status.state in _TERMINAL_STATES
+
+    @staticmethod
+    def _raise_on_failure(response: StatementResponse) -> None:
+        """
+        Raises unless the statement succeeded.
+
+        Raises:
+            _TableBusyError: If the failure reports that the table is already being refreshed.
+            ComputationError: For any other failure, with a message that carries no statement text.
+        """
+        status = response.status
+        if status is not None and status.state == StatementState.SUCCEEDED:
+            return
+        error = status.error if status is not None else None
+        if error is not None and error.message is not None and _is_busy_message(error.message):
+            raise _TableBusyError("Issue history table is already being refreshed.")
+        state = status.state.value if status is not None and status.state is not None else "UNKNOWN"
+        error_code = error.error_code.value if error is not None and error.error_code is not None else "NONE"
+        raise ComputationError(f"Issue tracking statement ended in state {state} (error code: {error_code}).")

@@ -23,7 +23,14 @@ from databricks.labs.dqx.anomaly.model_config import (
     TrainingMetadata,
     compute_config_hash,
 )
-from databricks.labs.dqx.config import AnomalyConfig, InputConfig, RunConfig, WorkspaceConfig
+from databricks.labs.dqx.config import (
+    AnomalyConfig,
+    InputConfig,
+    IssueTrackingConfig,
+    OutputConfig,
+    RunConfig,
+    WorkspaceConfig,
+)
 from databricks.labs.dqx.installer.workflow_installer import WorkflowDeployment
 from databricks.labs.dqx.installer.workflow_task import Task
 from databricks.labs.dqx.contexts.workflow_context import WorkflowContext
@@ -198,3 +205,40 @@ def anomaly_cleanup_workspace() -> Mock:
     workspace.registered_models = create_autospec(RegisteredModelsAPI, instance=True)
     workspace.model_versions = create_autospec(ModelVersionsAPI, instance=True)
     return workspace
+
+
+@pytest.fixture
+def make_issue_tracking_config() -> Callable[..., IssueTrackingConfig]:
+    """Build issue tracking configs from a valid base, overriding fields per test (validation runs on each)."""
+
+    def create(
+        *,
+        keys: list[str] | None = None,
+        observations_config: OutputConfig | None = None,
+        history_location: str | None = None,
+        apply_as_deletes: str | None = None,
+        sequence_by: str | None = None,
+        trace_source_rows: bool = False,
+        track_warnings: bool = True,
+        observation_retention_days: int = 90,
+        refresh_interval: str = "5 MINUTES",
+        warehouse_id: str | None = None,
+    ) -> IssueTrackingConfig:
+        return IssueTrackingConfig(
+            keys=["order_id"] if keys is None else keys,
+            observations_config=(
+                OutputConfig(location="main.dq.orders_observations")
+                if observations_config is None
+                else observations_config
+            ),
+            history_location="main.dq.orders_history" if history_location is None else history_location,
+            apply_as_deletes=apply_as_deletes,
+            sequence_by=sequence_by,
+            trace_source_rows=trace_source_rows,
+            track_warnings=track_warnings,
+            observation_retention_days=observation_retention_days,
+            refresh_interval=refresh_interval,
+            warehouse_id=warehouse_id,
+        )
+
+    return create
