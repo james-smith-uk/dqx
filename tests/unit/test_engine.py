@@ -1,9 +1,11 @@
 import re
 from datetime import datetime, timezone
+
 from unittest.mock import create_autospec, Mock, PropertyMock
 
 import pytest
 import pyspark.sql.functions as F
+from pyspark import cloudpickle
 from pyspark.errors import AnalysisException, PySparkException
 from pyspark.sql import Column, SparkSession
 from pyspark.sql.types import ArrayType, StringType, StructField, StructType
@@ -597,6 +599,7 @@ def _real_issue_history(
     observations_options: dict[str, str] | None = None,
     observations_trigger: dict[str, str | bool] | None = None,
     warehouse_id: str | None = None,
+    observations_location: str = "catalog.schema.observations",
 ) -> DQIssueHistory:
     """Builds a real issue history, with no warehouse unless one is given.
 
@@ -605,7 +608,7 @@ def _real_issue_history(
     config = IssueTrackingConfig(
         keys=["order_id"],
         observations_config=OutputConfig(
-            location="catalog.schema.observations",
+            location=observations_location,
             options=observations_options or {},
             trigger=observations_trigger or {},
         ),
@@ -650,12 +653,15 @@ def _streaming_tracked_engine(
     observations_options: dict[str, str] | None = None,
     observations_trigger: dict[str, str | bool] | None = None,
     run_id: str | None = None,
+    stub_micro_batch: bool = True,
+    observations_location: str = "catalog.schema.observations",
+    output_query: Mock | None = None,
 ) -> tuple[DQEngine, Mock, Mock, Mock, Mock]:
     """Builds an engine with a real issue history and a streaming checked DataFrame.
 
     Returns the engine, the checked DataFrame, the observations writer, the observations query and the mock that stands
-    in for *save_issue_observations_micro_batch*. The output query is the return value of the patched
-    *save_dataframe_as_table*.
+    in for *save_issue_observations_micro_batch* (unused when *stub_micro_batch* is False, so the real function is
+    passed to *foreachBatch*). The output query is the return value of the patched *save_dataframe_as_table*.
     """
     mock_spark.conf.get.return_value = None
     mock_spark.range.return_value.select.return_value.first.return_value = [_SERVER_TIME_MICROS]
@@ -665,13 +671,14 @@ def _streaming_tracked_engine(
     observations_writer.trigger.return_value = observations_writer
     observations_query = Mock(name="observations_query")
     observations_writer.start.return_value = observations_query
-    checked_df.writeStream.foreachBatch.return_value.options.return_value = observations_writer
+    checked_df.writeStream.queryName.return_value.foreachBatch.return_value.options.return_value = observations_writer
 
     issue_history = _real_issue_history(
         mock_workspace_client,
         mock_spark,
         observations_options=_CHECKPOINT_OPTIONS if observations_options is None else observations_options,
         observations_trigger=observations_trigger,
+        observations_location=observations_location,
     )
     extra_params = ExtraParams(run_id_overwrite=run_id) if run_id else ExtraParams()
     engine = DQEngine(
@@ -688,19 +695,20 @@ def _streaming_tracked_engine(
     )
     monkeypatch.setattr(engine_module, "read_input_data", Mock(return_value=checked_df))
     monkeypatch.setattr(engine_module, "log_dataframe_telemetry", Mock())
-    output_query = Mock(name="output_query")
+    output_query = Mock(name="output_query") if output_query is None else output_query
     monkeypatch.setattr(engine_module, "save_dataframe_as_table", Mock(return_value=output_query))
     monkeypatch.setattr(DQEngine, "get_streaming_metrics_listener", Mock())
     micro_batch_save = Mock()
-    monkeypatch.setattr(engine_module, "save_issue_observations_micro_batch", micro_batch_save)
+    if stub_micro_batch:
+        monkeypatch.setattr(engine_module, "save_issue_observations_micro_batch", micro_batch_save)
     return engine, checked_df, observations_writer, observations_query, micro_batch_save
 
 
-def _save_streaming(engine: DQEngine, output_config: OutputConfig) -> None:
+def _save_streaming(engine: DQEngine, output_config: OutputConfig, checks: list | None = None) -> None:
     engine.apply_checks_and_save_in_table(
         input_config=InputConfig(location="catalog.schema.input", is_streaming=True),
         output_config=output_config,
-        checks=[],
+        checks=[] if checks is None else checks,
         metrics_config=OutputConfig(location="catalog.schema.metrics"),
     )
 
@@ -716,8 +724,8 @@ def test_streaming_save_starts_observations_query_with_observation_options(
         engine, output_config=OutputConfig(location="catalog.schema.output", trigger={"availableNow": True})
     )
 
-    checked_df.writeStream.foreachBatch.assert_called_once()
-    checked_df.writeStream.foreachBatch.return_value.options.assert_called_once_with(
+    checked_df.writeStream.queryName.return_value.foreachBatch.assert_called_once()
+    checked_df.writeStream.queryName.return_value.foreachBatch.return_value.options.assert_called_once_with(
         checkpointLocation="/Volumes/catalog/schema/volume/observations"
     )
     writer.start.assert_called_once_with()
@@ -777,7 +785,7 @@ def test_streaming_micro_batch_function_gets_the_run_id_and_skipped_fingerprints
         mock_workspace_client, mock_spark, monkeypatch, run_id="run-42"
     )
     _save_streaming(engine, output_config=OutputConfig(location="catalog.schema.output"))
-    write_micro_batch = checked_df.writeStream.foreachBatch.call_args.args[0]
+    write_micro_batch = checked_df.writeStream.queryName.return_value.foreachBatch.call_args.args[0]
     micro_batch = Mock(name="micro_batch")
 
     write_micro_batch(micro_batch, 7)
@@ -787,6 +795,68 @@ def test_streaming_micro_batch_function_gets_the_run_id_and_skipped_fingerprints
     assert micro_batch_save.call_args.kwargs["run_id"] == "run-42"
     assert micro_batch_save.call_args.kwargs["skipped_fingerprints"] == frozenset({"skipped-fp"})
     assert micro_batch_save.call_args.kwargs["config"].keys == ["order_id"]
+
+
+@pytest.mark.parametrize(
+    ("observations_location", "query_name"),
+    [
+        ("catalog.schema.observations", "dqx_issue_observations_catalog_schema_observations"),
+        ("`catalog`.`my-schema`.`orders v2`", "dqx_issue_observations__catalog___my_schema___orders_v2_"),
+    ],
+    ids=["plain-name", "characters-outside-identifier-set"],
+)
+def test_streaming_observations_query_is_named_after_the_observations_table(
+    mock_workspace_client, mock_spark, monkeypatch, observations_location, query_name
+):
+    engine, checked_df, _, _, _ = _streaming_tracked_engine(
+        mock_workspace_client, mock_spark, monkeypatch, observations_location=observations_location
+    )
+
+    _save_streaming(engine, output_config=OutputConfig(location="catalog.schema.output"))
+
+    checked_df.writeStream.queryName.assert_called_once_with(query_name)
+
+
+def test_streaming_observations_start_failure_stops_the_output_query_and_raises(
+    mock_workspace_client, mock_spark, monkeypatch
+):
+    output_query = Mock(name="output_query")
+    engine, _, observations_writer, _, _ = _streaming_tracked_engine(
+        mock_workspace_client, mock_spark, monkeypatch, output_query=output_query
+    )
+    observations_writer.start.side_effect = RuntimeError("checkpoint is not accessible")
+
+    with pytest.raises(RuntimeError, match="checkpoint is not accessible"):
+        _save_streaming(engine, output_config=OutputConfig(location="catalog.schema.output"))
+
+    output_query.stop.assert_called_once_with()
+
+
+def test_streaming_micro_batch_writer_survives_a_cloudpickle_round_trip(mock_workspace_client, mock_spark, monkeypatch):
+    # Spark Connect serializes the foreachBatch function with cloudpickle, so the arguments must survive it.
+    checks = [
+        DQRowRule(name="name_not_null", check_func=check_funcs.is_not_null, column="name"),
+        DQRowRule(
+            name="amount_in_range",
+            check_func=check_funcs.is_in_range,
+            column="amount",
+            check_func_kwargs={"min_limit": 0, "max_limit": 100},
+            filter="amount > 0",
+        ),
+        DQRowRule(name="a_not_null", check_func=check_funcs.is_not_null, column=F.col("a")),
+    ]
+    engine, checked_df, _, _, _ = _streaming_tracked_engine(
+        mock_workspace_client, mock_spark, monkeypatch, stub_micro_batch=False, run_id="run-42"
+    )
+    _save_streaming(engine, output_config=OutputConfig(location="catalog.schema.output"), checks=checks)
+    micro_batch_writer = checked_df.writeStream.queryName.return_value.foreachBatch.call_args.args[0]
+
+    restored = cloudpickle.loads(cloudpickle.dumps(micro_batch_writer))
+
+    assert restored.keywords["config"] == micro_batch_writer.keywords["config"]
+    assert restored.keywords["run_id"] == "run-42"
+    assert restored.keywords["skipped_fingerprints"] == frozenset({"skipped-fp"})
+    assert [rule.rule_fingerprint for rule in restored.keywords["checks"]] == [rule.rule_fingerprint for rule in checks]
 
 
 def _issue_tracking_engine(mock_workspace_client, mock_spark, issue_history: DQIssueHistory | None = None) -> DQEngine:
