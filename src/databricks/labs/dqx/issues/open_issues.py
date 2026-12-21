@@ -1,17 +1,28 @@
 """Open-key lookup: the last known failed set of every key with open issues (spec section 5.1)."""
 
-from pyspark.sql import DataFrame, SparkSession
+import pyspark.sql.functions as F
+from pyspark.sql import Column, DataFrame, SparkSession, Window
 
 from databricks.labs.dqx.config import IssueTrackingConfig
+from databricks.labs.dqx.schema.issue_tracking_schema import (
+    FAILED_FINGERPRINTS_COLUMN,
+    HISTORY_END_AT_COLUMN,
+    IS_DELETE_COLUMN,
+    RUN_TIME_COLUMN,
+)
+from databricks.labs.dqx.utils import table_exists
+
+_WATERMARK_COLUMN = "_history_watermark"
+_RANK_COLUMN = "_observation_rank"
 
 
 def read_open_issues(spark: SparkSession, config: IssueTrackingConfig) -> DataFrame | None:
     """
     Reads the last known failed set of every key with open issues.
 
-    Takes the current history versions with a non-empty *failed_fingerprints*, overlaid with the latest
-    observation per key whose *run_time* is above the history's processing watermark (*max(run_time)*), so that
-    observations not yet processed by the asynchronously refreshed history take precedence.
+    Takes the current history versions with a non-empty *failed_fingerprints*, overlaid with the latest observation per
+    key whose *run_time* is above the history's processing watermark (*max(run_time)*), so that observations not yet
+    processed by the asynchronously refreshed history take precedence.
 
     Args:
         spark: Spark session.
@@ -21,4 +32,62 @@ def read_open_issues(spark: SparkSession, config: IssueTrackingConfig) -> DataFr
         The key columns and *failed_fingerprints* of every open key, with a broadcast hint, or None when neither
         the history table nor the observations table exists yet.
     """
-    raise NotImplementedError
+    history_name = config.history_location
+    observations_name = config.observations_config.location
+    has_history = table_exists(spark, history_name)
+    has_observations = table_exists(spark, observations_name)
+    if not has_history and not has_observations:
+        return None
+
+    open_state: DataFrame | None = None
+    if has_history:
+        history = spark.table(history_name)
+        open_state = history.where(
+            F.col(HISTORY_END_AT_COLUMN).isNull() & (F.size(F.col(FAILED_FINGERPRINTS_COLUMN)) > 0)
+        ).select(*_open_columns(config))
+
+    if has_observations:
+        observations = spark.table(observations_name)
+        if has_history:
+            observations = _above_watermark(observations, spark.table(history_name))
+        latest = _latest_per_key(observations, config)
+        observed_open = latest.where(_is_open_observation(config)).select(*_open_columns(config))
+        if open_state is None:
+            open_state = observed_open
+        else:
+            # Observations above the watermark take precedence over the history version of the same key.
+            overridden = open_state.join(latest.select(*config.keys), on=config.keys, how="left_anti")
+            open_state = overridden.unionByName(observed_open)
+
+    if open_state is None:
+        return None
+    return F.broadcast(open_state)
+
+
+def _open_columns(config: IssueTrackingConfig) -> list[str]:
+    return [*config.keys, FAILED_FINGERPRINTS_COLUMN]
+
+
+def _above_watermark(observations: DataFrame, history: DataFrame) -> DataFrame:
+    """Keeps the observations with *run_time* above the history's *max(run_time)*, or all when history is empty."""
+    watermark = history.agg(F.max(F.col(RUN_TIME_COLUMN)).alias(_WATERMARK_COLUMN))
+    above = F.col(_WATERMARK_COLUMN).isNull() | (F.col(RUN_TIME_COLUMN) > F.col(_WATERMARK_COLUMN))
+    return observations.crossJoin(F.broadcast(watermark)).where(above).drop(_WATERMARK_COLUMN)
+
+
+def _latest_per_key(observations: DataFrame, config: IssueTrackingConfig) -> DataFrame:
+    """Keeps the latest observation per key, ordered by *run_time* and then by *sequence_by* when configured."""
+    order: list[Column] = [F.col(RUN_TIME_COLUMN).desc()]
+    if config.sequence_by is not None:
+        order.append(F.col(config.sequence_by).desc())
+    window = Window.partitionBy(*config.keys).orderBy(*order)
+    ranked = observations.withColumn(_RANK_COLUMN, F.row_number().over(window))
+    return ranked.where(F.col(_RANK_COLUMN) == 1).drop(_RANK_COLUMN)
+
+
+def _is_open_observation(config: IssueTrackingConfig) -> Column:
+    """An observation keeps its key open unless it is a delete or leaves an empty failed set."""
+    is_open = F.size(F.col(FAILED_FINGERPRINTS_COLUMN)) > 0
+    if config.apply_as_deletes is not None:
+        is_open = is_open & ~F.col(IS_DELETE_COLUMN)
+    return is_open
