@@ -8,8 +8,8 @@ import re
 import sys
 from concurrent import futures
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
-from functools import cached_property
+from datetime import datetime, timezone
+from functools import cached_property, partial
 from typing import Any, NamedTuple, cast
 from uuid import uuid4
 
@@ -73,7 +73,6 @@ from databricks.labs.dqx.io import read_input_data, save_dataframe_as_table, get
 from databricks.labs.dqx.telemetry import telemetry_logger, log_telemetry, log_dataframe_telemetry, is_dlt_pipeline
 from databricks.sdk import WorkspaceClient
 from databricks.labs.dqx.errors import (
-    ComputationError,
     InvalidCheckError,
     InvalidConfigError,
     InvalidParameterError,
@@ -99,7 +98,11 @@ from databricks.labs.dqx.actions.delivery import WebhookClient
 from databricks.labs.dqx.actions.log_sanitize import sanitize_for_log
 from databricks.labs.dqx.checks_semantic_validator import ChecksSemanticValidator, ChecksSemanticValidationMode
 from databricks.labs.dqx.issues import DQIssueHistory
-from databricks.labs.dqx.issues.engine_hook import save_issue_observations
+from databricks.labs.dqx.issues.engine_hook import (
+    save_issue_observations,
+    save_issue_observations_micro_batch,
+    server_run_time,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1516,9 +1519,12 @@ class DQEngine(DQEngineBase):
     def _validate_streaming_issue_tracking(self) -> None:
         """Checks what streaming issue tracking needs: a checkpoint, and a run time per micro-batch.
 
+        The history table of a streaming save is created through *spark.sql*, because the micro-batch function runs
+        on the Spark side and cannot use a SQL warehouse, so *warehouse_id* is rejected.
+
         Raises:
-            InvalidParameterError: If the observations options have no checkpoint location, or *run_time_overwrite* is
-                set, which would give every micro-batch the same run time.
+            InvalidParameterError: If the observations options have no checkpoint location, if *run_time_overwrite* is
+                set (which would give every micro-batch the same run time), or if a *warehouse_id* is configured.
         """
         if self._engine.run_time_overwrite is not None:
             raise InvalidParameterError(
@@ -1526,8 +1532,13 @@ class DQEngine(DQEngineBase):
             )
         if self._issue_history is None:
             return
-        observation_options = self._issue_history.config.observations_config.options
-        if not any(key.lower() == _CHECKPOINT_LOCATION_OPTION.lower() for key in observation_options):
+        config = self._issue_history.config
+        if config.warehouse_id is not None:
+            raise InvalidParameterError(
+                "Streaming issue tracking creates the history table through spark.sql on serverless compute: "
+                "remove warehouse_id from the issue_tracking configuration"
+            )
+        if not any(key.lower() == _CHECKPOINT_LOCATION_OPTION.lower() for key in config.observations_config.options):
             raise InvalidParameterError(
                 "Streaming issue tracking requires a checkpoint: set "
                 f"'{_CHECKPOINT_LOCATION_OPTION}' in the issue_tracking observations_config options"
@@ -1643,8 +1654,20 @@ class DQEngine(DQEngineBase):
         """
         if self._issue_history is None:
             return None
-        writer = applied.checked_df.writeStream.foreachBatch(self._observations_batch_writer(applied)).options(
-            **self._issue_history.config.observations_config.options
+        config = self._issue_history.config
+        # The micro-batch function is serialized by Spark Connect, so it gets only picklable arguments: no engine,
+        # workspace client or issue history.
+        micro_batch_writer = partial(
+            save_issue_observations_micro_batch,
+            config=config,
+            checks=applied.rules,
+            skipped_fingerprints=applied.skipped,
+            run_id=self._engine.run_id,
+            errors_column=self._engine.result_column_names[ColumnArguments.ERRORS],
+            warnings_column=self._engine.result_column_names[ColumnArguments.WARNINGS],
+        )
+        writer = applied.checked_df.writeStream.foreachBatch(micro_batch_writer).options(
+            **config.observations_config.options
         )
         trigger = self._observations_trigger(output_config, quarantine_config)
         if trigger:
@@ -1670,20 +1693,9 @@ class DQEngine(DQEngineBase):
         main_config = output_config if output_config is not None else quarantine_config
         return main_config.trigger if main_config is not None else {}
 
-    def _observations_batch_writer(self, applied: _SaveChecks) -> Callable[[DataFrame, int], None]:
-        """Returns the *foreachBatch* function that saves the issue observations of each micro-batch of a streaming save."""
-
-        def write_micro_batch(batch_df: DataFrame, _batch_id: int) -> None:
-            self._save_issue_observations(batch_df, applied.rules, applied.skipped, self._server_run_time())
-
-        return write_micro_batch
-
     def _server_run_time(self) -> datetime:
         """Returns the current time of the Spark server, as a timezone-aware UTC datetime."""
-        server_time = self.spark.range(1).select(F.unix_micros(F.current_timestamp())).first()
-        if server_time is None:
-            raise ComputationError("Could not read the current time of the Spark server.")
-        return datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=server_time[0])
+        return server_run_time(self.spark)
 
     def _save_issue_observations(
         self, checked_df: DataFrame, checks: list[DQRule], skipped_fingerprints: frozenset[str], run_time: datetime
