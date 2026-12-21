@@ -7,6 +7,7 @@ from databricks.labs.dqx.config import IssueTrackingConfig
 from databricks.labs.dqx.schema.issue_tracking_schema import (
     FAILED_FINGERPRINTS_COLUMN,
     HISTORY_END_AT_COLUMN,
+    HISTORY_START_AT_COLUMN,
     IS_DELETE_COLUMN,
     RUN_TIME_COLUMN,
 )
@@ -21,8 +22,9 @@ def read_open_issues(spark: SparkSession, config: IssueTrackingConfig) -> DataFr
     Reads the last known failed set of every key with open issues.
 
     Takes the current history versions with a non-empty *failed_fingerprints*, overlaid with the latest observation per
-    key whose *run_time* is above the history's processing watermark (*max(run_time)*), so that observations not yet
-    processed by the asynchronously refreshed history take precedence.
+    key whose *run_time* is above the history's processing watermark, so that observations not yet processed by the
+    asynchronously refreshed history take precedence. The watermark also counts the *__END_AT* run times, so processed
+    deletes advance it.
 
     Args:
         spark: Spark session.
@@ -68,9 +70,27 @@ def _open_columns(config: IssueTrackingConfig) -> list[str]:
     return [*config.keys, FAILED_FINGERPRINTS_COLUMN]
 
 
+def _history_watermark(history: DataFrame) -> DataFrame:
+    """One-row frame with the processing watermark of the history.
+
+    The watermark is the greatest run time over the record *run_time* and the *run_time* fields of the AUTO CDC
+    *__START_AT* and *__END_AT* structs. Deletes close a version without changing its *run_time*, so *__END_AT*
+    is what advances the watermark on delete-only runs. Nulls are ignored; the result is null for an empty history.
+    """
+    start_run_time = F.col(HISTORY_START_AT_COLUMN).getField(RUN_TIME_COLUMN)
+    end_run_time = F.col(HISTORY_END_AT_COLUMN).getField(RUN_TIME_COLUMN)
+    return history.agg(
+        F.greatest(
+            F.max(F.col(RUN_TIME_COLUMN)),
+            F.max(start_run_time),
+            F.max(end_run_time),
+        ).alias(_WATERMARK_COLUMN)
+    )
+
+
 def _above_watermark(observations: DataFrame, history: DataFrame) -> DataFrame:
-    """Keeps the observations with *run_time* above the history's *max(run_time)*, or all when history is empty."""
-    watermark = history.agg(F.max(F.col(RUN_TIME_COLUMN)).alias(_WATERMARK_COLUMN))
+    """Keeps the observations with *run_time* above the history watermark, or all when history is empty."""
+    watermark = _history_watermark(history)
     above = F.col(_WATERMARK_COLUMN).isNull() | (F.col(RUN_TIME_COLUMN) > F.col(_WATERMARK_COLUMN))
     return observations.crossJoin(F.broadcast(watermark)).where(above).drop(_WATERMARK_COLUMN)
 
