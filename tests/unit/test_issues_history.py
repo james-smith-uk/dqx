@@ -18,6 +18,7 @@ from databricks.sdk.service.sql import (
 
 from databricks.labs.dqx.errors import ComputationError, InvalidConfigError
 from databricks.labs.dqx.issues.ddl import build_history_ddl
+from databricks.labs.dqx.issues import history
 from databricks.labs.dqx.issues.history import DQIssueHistory
 
 OBSERVATIONS = "main.dq.orders_observations"
@@ -169,7 +170,8 @@ def test_cancelled_warehouse_statement_raises(ws, spark, make_issue_tracking_con
         DQIssueHistory(ws, spark, make_issue_tracking_config(warehouse_id=WAREHOUSE_ID)).refresh()
 
 
-def test_warehouse_statement_is_polled_until_terminal(ws, spark, make_issue_tracking_config):
+def test_warehouse_statement_is_polled_until_terminal(ws, spark, make_issue_tracking_config, monkeypatch):
+    monkeypatch.setattr(history, "STATEMENT_POLL_SECONDS", 0)
     ws.statement_execution.execute_statement.return_value = statement_response(StatementState.PENDING)
     ws.statement_execution.get_statement.side_effect = [
         statement_response(StatementState.RUNNING),

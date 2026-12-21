@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 
 # How long the warehouse holds a request before returning a statement id to poll.
 _STATEMENT_WAIT_TIMEOUT = "50s"
-_STATEMENT_POLL_SECONDS = 1.0
+STATEMENT_POLL_SECONDS = 1.0
 _STATEMENT_MAX_POLLS = 1800
 _TERMINAL_STATES = frozenset(
     {StatementState.SUCCEEDED, StatementState.FAILED, StatementState.CANCELED, StatementState.CLOSED}
@@ -180,7 +180,7 @@ class DQIssueHistory:
         while not self._is_terminal(response):
             if polls >= _STATEMENT_MAX_POLLS or statement_id is None:
                 raise ComputationError("Issue tracking statement did not finish on the SQL warehouse in time.")
-            time.sleep(_STATEMENT_POLL_SECONDS)
+            time.sleep(STATEMENT_POLL_SECONDS)
             polls += 1
             response = self.ws.statement_execution.get_statement(statement_id)
         self._raise_on_failure(response)
