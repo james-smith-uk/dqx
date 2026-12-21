@@ -1,7 +1,7 @@
 import pytest
 
 from databricks.labs.dqx.config import IssueTrackingConfig, OutputConfig
-from databricks.labs.dqx.errors import InvalidParameterError
+from databricks.labs.dqx.errors import InvalidConfigError, InvalidParameterError
 from databricks.labs.dqx.issues.episodes import build_episode_view_ddl
 
 EXPECTED_VIEW_DDL = """CREATE OR REPLACE VIEW `main`.`dq`.`orders_issue_episodes` AS
@@ -135,8 +135,9 @@ def test_episode_view_ddl_quotes_multi_part_locations_as_separate_identifiers():
     "history_location",
     ["main.dq.orders; DROP TABLE main.dq.x", "main.dq.`orders", "main.dq.orders'--"],
 )
-def test_episode_view_ddl_rejects_unsafe_history_location(history_location: str):
-    with pytest.raises(InvalidParameterError):
+def test_unsafe_history_location_is_rejected_before_building_the_view(history_location: str):
+    # The configuration rejects an unsafe history location, so no view statement can be built from it.
+    with pytest.raises(InvalidConfigError):
         build_episode_view_ddl(_config(["order_id"], history_location), "main.dq.metrics", "main.dq.episodes")
 
 
