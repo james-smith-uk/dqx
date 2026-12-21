@@ -15,10 +15,15 @@ def test_valid_defaults_are_accepted(make_issue_tracking_config):
     assert config.track_warnings is True
 
 
-@pytest.mark.parametrize("keys", [[], [" "], ["order_id", "ORDER_ID"]])
+@pytest.mark.parametrize("keys", [[], [" "], ["order_id", "ORDER_ID"], "order_id", ["order_id", 1], [None]])
 def test_rejects_invalid_keys(keys, make_issue_tracking_config):
     with pytest.raises(InvalidConfigError):
         make_issue_tracking_config(keys=keys)
+
+
+def test_bare_string_key_is_rejected_not_split_into_characters(make_issue_tracking_config):
+    with pytest.raises(InvalidConfigError, match="list of column names"):
+        make_issue_tracking_config(keys="order_id")
 
 
 @pytest.mark.parametrize("reserved", ["failed_fingerprints", "RUN_ID", "run_time", "is_delete", "__START_AT"])
@@ -41,6 +46,22 @@ def test_accepts_sequence_by_that_is_not_a_key(make_issue_tracking_config):
     config = make_issue_tracking_config(sequence_by="updated_at")
 
     assert config.sequence_by == "updated_at"
+
+
+@pytest.mark.parametrize("sequence_by", ["", "   "])
+def test_rejects_blank_sequence_by(sequence_by, make_issue_tracking_config):
+    with pytest.raises(InvalidConfigError, match="sequence_by"):
+        make_issue_tracking_config(sequence_by=sequence_by)
+
+
+@pytest.mark.parametrize("warehouse_id", ["", "  "])
+def test_rejects_blank_warehouse_id(warehouse_id, make_issue_tracking_config):
+    with pytest.raises(InvalidConfigError, match="warehouse_id"):
+        make_issue_tracking_config(warehouse_id=warehouse_id)
+
+
+def test_accepts_unset_warehouse_id(make_issue_tracking_config):
+    assert make_issue_tracking_config(warehouse_id=None).warehouse_id is None
 
 
 @pytest.mark.parametrize("mode", ["overwrite", "merge", "APPEND"])
@@ -104,11 +125,31 @@ def test_accepts_supported_refresh_intervals(interval, make_issue_tracking_confi
 
 @pytest.mark.parametrize(
     "interval",
-    ["5 SECONDS", "0 MINUTES", "5MINUTES", "five MINUTES", "5 MINUTES\n", " 5 MINUTES", "5 DAYS", "-1 HOURS"],
+    [
+        "5 SECONDS",
+        "0 MINUTES",
+        "5MINUTES",
+        "five MINUTES",
+        "5 MINUTES\n",
+        " 5 MINUTES",
+        "5 DAYS",
+        "-1 HOURS",
+        "1234567 MINUTES",
+        "99999999999999999999 HOURS",
+    ],
 )
 def test_rejects_invalid_refresh_intervals(interval, make_issue_tracking_config):
     with pytest.raises(InvalidConfigError, match="refresh_interval"):
         make_issue_tracking_config(refresh_interval=interval)
+
+
+def test_validate_rejects_refresh_interval_changed_after_construction(make_issue_tracking_config):
+    config = make_issue_tracking_config()
+
+    config.refresh_interval = "5 MINUTES; DROP TABLE x"
+
+    with pytest.raises(InvalidConfigError, match="refresh_interval"):
+        config.validate()
 
 
 @pytest.mark.parametrize("days", [0, -1])
