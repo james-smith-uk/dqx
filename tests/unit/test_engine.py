@@ -24,6 +24,7 @@ from databricks.labs.dqx.config import InputConfig, OutputConfig
 from databricks.labs.dqx.base import DQEngineBase
 from databricks.labs.dqx.engine import DQEngine, DQEngineCore
 from databricks.labs.dqx.engine import InvalidCheckError, InvalidParameterError
+from databricks.labs.dqx.issues import DQIssueHistory
 from databricks.labs.dqx.metrics_observer import DQMetricsObserver
 from databricks.labs.dqx.schema import dq_result_schema
 from databricks.labs.dqx.rule import DQDatasetRule, CHECK_FUNC_REGISTRY_ORIGINAL_COLUMNS_PRESELECTION
@@ -516,6 +517,48 @@ def test_apply_checks_and_save_in_table_metrics_only_streaming_unsupported(
     with pytest.raises(InvalidParameterError, match="Metrics-only writes are not supported for streaming input"):
         save_method(
             input_config=InputConfig(location="catalog.schema.input", is_streaming=True),
+            checks=[],
+            metrics_config=OutputConfig(location="catalog.schema.metrics"),
+        )
+
+
+def test_engine_creation_rejects_issue_history_without_observer(mock_workspace_client, mock_spark):
+    issue_history = create_autospec(DQIssueHistory, instance=True)
+
+    with pytest.raises(InvalidParameterError, match="Issue tracking requires a metrics observer"):
+        DQEngine(mock_workspace_client, mock_spark, issue_history=issue_history)
+
+
+@pytest.mark.parametrize(
+    "save_method_name",
+    ["apply_checks_and_save_in_table", "apply_checks_by_metadata_and_save_in_table"],
+)
+def test_save_with_issue_history_requires_metrics_config(mock_workspace_client, mock_spark, save_method_name):
+    issue_history = create_autospec(DQIssueHistory, instance=True)
+    engine = DQEngine(mock_workspace_client, mock_spark, observer=DQMetricsObserver(), issue_history=issue_history)
+    save_method = getattr(engine, save_method_name)
+
+    with pytest.raises(InvalidParameterError, match="Issue tracking requires 'metrics_config'"):
+        save_method(
+            input_config=InputConfig(location="catalog.schema.input"),
+            output_config=OutputConfig(location="catalog.schema.output"),
+            checks=[],
+        )
+
+
+@pytest.mark.parametrize(
+    "save_method_name",
+    ["apply_checks_and_save_in_table", "apply_checks_by_metadata_and_save_in_table"],
+)
+def test_save_with_issue_history_rejects_streaming_input(mock_workspace_client, mock_spark, save_method_name):
+    issue_history = create_autospec(DQIssueHistory, instance=True)
+    engine = DQEngine(mock_workspace_client, mock_spark, observer=DQMetricsObserver(), issue_history=issue_history)
+    save_method = getattr(engine, save_method_name)
+
+    with pytest.raises(InvalidParameterError, match="Issue tracking currently supports batch input"):
+        save_method(
+            input_config=InputConfig(location="catalog.schema.input", is_streaming=True),
+            output_config=OutputConfig(location="catalog.schema.output"),
             checks=[],
             metrics_config=OutputConfig(location="catalog.schema.metrics"),
         )

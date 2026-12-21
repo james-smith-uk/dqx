@@ -96,6 +96,8 @@ from databricks.labs.dqx.secrets import SecretResolver
 from databricks.labs.dqx.actions.delivery import WebhookClient
 from databricks.labs.dqx.actions.log_sanitize import sanitize_for_log
 from databricks.labs.dqx.checks_semantic_validator import ChecksSemanticValidator, ChecksSemanticValidationMode
+from databricks.labs.dqx.issues import DQIssueHistory
+from databricks.labs.dqx.issues.engine_hook import save_issue_observations
 
 logger = logging.getLogger(__name__)
 
@@ -881,6 +883,36 @@ def _read_case_sensitivity_for_array_paths(spark: SparkSession, checks: list[DQR
     return None
 
 
+def get_skipped_rule_fingerprints(engine: DQEngineCore, rules: list[DQRule], checked_df: DataFrame) -> set[str]:
+    """
+    Returns the fingerprints of the rules whose evaluation is skipped, as reported in the summary metrics.
+
+    Args:
+        engine: Core engine whose run state (run id, run time, user metadata and validation settings) the rules are
+            evaluated with.
+        rules: The applied rules.
+        checked_df: The DataFrame the rules were applied to, with the result columns.
+
+    Returns:
+        Rule fingerprints of the skipped rules.
+    """
+    case_sensitive = _read_case_sensitivity_for_array_paths(engine.spark, rules)
+    return {
+        rule.rule_fingerprint
+        for rule in rules
+        if DQRuleManager(
+            check=rule,
+            df=checked_df,
+            spark=engine.spark,
+            engine_user_metadata=engine.engine_user_metadata,
+            run_time_overwrite=engine.run_time_overwrite,
+            run_id=engine.run_id,
+            eagerly_validate_checks=engine.eagerly_validate_checks,
+            case_sensitive=case_sensitive,
+        ).is_skipped
+    }
+
+
 def _keeps_input_rows(check: DQRule) -> bool:
     """
     Return True if applying *check* keeps the rows of its input DataFrame (it may still add columns).
@@ -999,6 +1031,10 @@ class DQEngine(DQEngineBase):
             action-events table. When provided, the action state store is seeded from it on first use and every
             fired action is appended to it, so frequency (*HOURLY* / *DAILY*) and *STATUS_CHANGE* suppression
             survive engine restarts. When *None*, alert state is in-memory only for the engine's lifetime.
+        issue_history: Optional *DQIssueHistory* (beta) for row-level issue resolution tracking. When provided, every
+            batch save (*apply_checks_and_save_in_table* / *apply_checks_by_metadata_and_save_in_table*) appends the
+            change-only issue observations and creates the history table on first use. Requires an *observer* and
+            *metrics_config* on each save, and batch input. When *None*, no observations are written.
     """
 
     def __init__(
@@ -1013,12 +1049,18 @@ class DQEngine(DQEngineBase):
         actions: list[DQAction | dict[str, object]] | None = None,
         action_evaluator_factory: Callable[[list[DQAction]], ActionEvaluator] | None = None,
         action_events_config: ActionEventsConfig | LakebaseActionsStorageConfig | None = None,
+        issue_history: DQIssueHistory | None = None,
     ):
         super().__init__(workspace_client)
 
         self._actions = [a if isinstance(a, DQAction) else ActionSerializer.from_dict(a) for a in (actions or [])]
         if self._actions and observer is None:
             raise InvalidParameterError("Actions require a metrics observer; construct DQEngine with observer=...")
+        if issue_history is not None and observer is None:
+            raise InvalidParameterError(
+                "Issue tracking requires a metrics observer; construct DQEngine with observer=..."
+            )
+        self._issue_history = issue_history
 
         self._extra_params = extra_params or ExtraParams()
         self.spark = SparkSession.builder.getOrCreate() if spark is None else spark
@@ -1352,6 +1394,69 @@ class DQEngine(DQEngineBase):
         if metrics_config is not None and not self._engine.observer:
             raise InvalidParameterError("Metrics cannot be collected for engine with no observer")
 
+    def _validate_issue_tracking(self, input_config: InputConfig, metrics_config: OutputConfig | None) -> None:
+        """Validate that a save can track issues, when the engine has an issue history.
+
+        Issue observations are derived from the summary metrics run, so *metrics_config* is required. Streaming input
+        is not supported yet.
+
+        Args:
+            input_config: Source configuration of the save.
+            metrics_config: Configuration for writing summary metrics, if any.
+
+        Raises:
+            InvalidParameterError: If the engine has an issue history but *metrics_config* is missing, or the input is
+                streaming.
+        """
+        if self._issue_history is None:
+            return
+        if metrics_config is None:
+            raise InvalidParameterError("Issue tracking requires 'metrics_config' to be provided")
+        if input_config.is_streaming:
+            raise InvalidParameterError("Issue tracking currently supports batch input; streaming is not supported yet")
+
+    def _observation_saver(self, checked_df: DataFrame, checks: list[DQRule]) -> Callable[[], None] | None:
+        """
+        Returns the action that saves the issue observations of a batch run, or None when issue tracking is off.
+
+        The run time is captured once here, so every observation of the run shares it.
+
+        Args:
+            checked_df: DataFrame returned by the checks, with the result columns.
+            checks: The checks applied to produce *checked_df*.
+
+        Returns:
+            A callable that appends the observations, or None when the engine has no issue history.
+        """
+        if self._issue_history is None:
+            return None
+        run_time = self._engine.run_time_overwrite or datetime.now(timezone.utc)
+        return lambda: self._save_issue_observations(checked_df, checks, run_time)
+
+    def _rules_for_issue_tracking(
+        self, checks: list[dict], custom_check_functions: dict[str, Callable] | None
+    ) -> list[DQRule]:
+        """Deserializes metadata checks for issue tracking; empty when the engine has no issue history."""
+        if self._issue_history is None:
+            return []
+        return deserialize_checks(checks, custom_check_functions)
+
+    def _save_issue_observations(self, checked_df: DataFrame, checks: list[DQRule], run_time: datetime) -> None:
+        """Appends the issue observations of a batch run to the issue history's observations table."""
+        if self._issue_history is None:
+            return
+        skipped_fingerprints = get_skipped_rule_fingerprints(self._engine, checks, checked_df)
+        save_issue_observations(
+            checked_df,
+            self._issue_history,
+            checks,
+            frozenset(skipped_fingerprints),
+            run_id=self._engine.run_id,
+            run_time=run_time,
+            errors_column=self._engine.result_column_names[ColumnArguments.ERRORS],
+            warnings_column=self._engine.result_column_names[ColumnArguments.WARNINGS],
+        )
+
     def _validate_metrics_only_save(
         self,
         input_config: InputConfig,
@@ -1374,6 +1479,7 @@ class DQEngine(DQEngineBase):
         output_config: OutputConfig | None,
         quarantine_config: OutputConfig,
         use_cached_result: bool,
+        after_writes: Callable[[], None] | None = None,
     ) -> tuple[StreamingQuery | None, StreamingQuery | None]:
         """
         Save valid rows using *output_config* (skipped when not provided) and invalid rows using *quarantine_config*.
@@ -1383,6 +1489,7 @@ class DQEngine(DQEngineBase):
             output_config: Optional configuration for writing valid records.
             quarantine_config: Configuration for writing invalid records.
             use_cached_result: Whether to cache *checked_df* while both outputs are written (see *persist_if_supported*).
+            after_writes: Optional action run after both outputs are written, while *checked_df* is still cached.
 
         Returns:
             The output and quarantine streaming queries; None for batch writes or when not written.
@@ -1393,6 +1500,8 @@ class DQEngine(DQEngineBase):
             if output_config is not None:
                 output_query = save_dataframe_as_table(self.get_valid(checked_df), output_config)
             quarantine_query = save_dataframe_as_table(self.get_invalid(checked_df), quarantine_config)
+            if after_writes is not None:
+                after_writes()
         finally:
             if persisted:
                 checked_df.unpersist()
@@ -1431,7 +1540,8 @@ class DQEngine(DQEngineBase):
                 *metrics_config* is provided for batch summary metrics.
             checks: Optional list of *DQRule* checks to apply. If not provided, checks_location must be provided.
             quarantine_config: Optional configuration for writing invalid records.
-            metrics_config: Optional configuration for writing summary metrics.
+            metrics_config: Optional configuration for writing summary metrics. Required when the engine has an
+                *issue_history*, which derives the issue observations from the summary metrics run.
             ref_dfs: Optional reference DataFrames used by checks.
             checks_location: Optional location of the checks.  At least one of the parameters 'checks' or 'checks_location' must be provided.
                 - If 'checks' parameter is provided, it is only used for reporting purposes
@@ -1447,7 +1557,8 @@ class DQEngine(DQEngineBase):
             InvalidParameterError: If both *checks* and *checks_location* are not specified, if none of
                 *output_config*, *quarantine_config*, and *metrics_config* are specified, if *metrics_config* is
                 provided while the engine has no observer to collect metrics, or if metrics-only is requested for
-                streaming.
+                streaming. When the engine has an *issue_history*, also if *metrics_config* is not provided or the
+                input is streaming.
         """
         logger.info(f"Applying checks to {input_config.location}")
 
@@ -1456,6 +1567,7 @@ class DQEngine(DQEngineBase):
 
         self._validate_save_destination_configs(output_config, quarantine_config, metrics_config)
         self._validate_metrics_observer(metrics_config)
+        self._validate_issue_tracking(input_config, metrics_config)
         self._validate_metrics_only_save(input_config, output_config, quarantine_config, metrics_config)
 
         if checks is None and checks_location:
@@ -1465,6 +1577,8 @@ class DQEngine(DQEngineBase):
             # raise an error if checks location not found
             checks_metadata = storage_handler.load(storage_config)
             checks = deserialize_checks(checks_metadata)
+
+        assert checks is not None  # guaranteed: either provided or loaded from checks_location above
 
         df = read_input_data(self.spark, input_config)
 
@@ -1480,7 +1594,11 @@ class DQEngine(DQEngineBase):
             else:
                 checked_df = check_result
             output_streaming_query, quarantine_streaming_query = self._save_valid_and_invalid(
-                checked_df, output_config, quarantine_config, use_cached_result
+                checked_df,
+                output_config,
+                quarantine_config,
+                use_cached_result,
+                after_writes=self._observation_saver(checked_df, checks),
             )
             target_streaming_query = quarantine_streaming_query
         else:
@@ -1494,8 +1612,10 @@ class DQEngine(DQEngineBase):
             else:
                 metrics_only_df = checked_df
             target_streaming_query = output_streaming_query
+            save_observations = self._observation_saver(checked_df, checks)
+            if save_observations is not None:
+                save_observations()
 
-        assert checks is not None  # guaranteed: either provided or loaded from checks_location above
         rule_set_fingerprint = compute_rule_set_fingerprint(checks) if checks else None
 
         _populate_batch_observation(metrics_config, batch_observation, metrics_only_df)
@@ -1568,7 +1688,8 @@ class DQEngine(DQEngineBase):
                 - *criticality* - Optional; either *error* (rows go only to the "bad" DataFrame) or *warn*
                   (rows appear in both DataFrames).
             quarantine_config: Optional configuration for writing invalid records.
-            metrics_config: Optional configuration for writing summary metrics.
+            metrics_config: Optional configuration for writing summary metrics. Required when the engine has an
+                *issue_history*, which derives the issue observations from the summary metrics run.
             custom_check_functions: Optional mapping of custom check function names
                 to callables/modules (e.g., globals()).
             ref_dfs: Optional reference DataFrames used by checks.
@@ -1586,7 +1707,8 @@ class DQEngine(DQEngineBase):
             InvalidParameterError: If both *checks* and *checks_location* are not specified, if none of
                 *output_config*, *quarantine_config*, and *metrics_config* are specified, if *metrics_config* is
                 provided while the engine has no observer to collect metrics, or if metrics-only is requested for
-                streaming.
+                streaming. When the engine has an *issue_history*, also if *metrics_config* is not provided or the
+                input is streaming.
         """
         logger.info(f"Applying checks to {input_config.location}")
 
@@ -1595,6 +1717,7 @@ class DQEngine(DQEngineBase):
 
         self._validate_save_destination_configs(output_config, quarantine_config, metrics_config)
         self._validate_metrics_observer(metrics_config)
+        self._validate_issue_tracking(input_config, metrics_config)
         self._validate_metrics_only_save(input_config, output_config, quarantine_config, metrics_config)
 
         if checks is None and checks_location:
@@ -1603,6 +1726,8 @@ class DQEngine(DQEngineBase):
             )
             # raise an error if checks location not found
             checks = storage_handler.load(storage_config)
+
+        assert checks is not None  # guaranteed: either provided or loaded from checks_location above
 
         df = read_input_data(self.spark, input_config)
 
@@ -1620,7 +1745,13 @@ class DQEngine(DQEngineBase):
             else:
                 checked_df = check_result
             output_streaming_query, quarantine_streaming_query = self._save_valid_and_invalid(
-                checked_df, output_config, quarantine_config, use_cached_result
+                checked_df,
+                output_config,
+                quarantine_config,
+                use_cached_result,
+                after_writes=self._observation_saver(
+                    checked_df, self._rules_for_issue_tracking(checks, custom_check_functions)
+                ),
             )
             target_streaming_query = quarantine_streaming_query
         else:
@@ -1636,8 +1767,12 @@ class DQEngine(DQEngineBase):
             else:
                 metrics_only_df = checked_df
             target_streaming_query = output_streaming_query
+            save_observations = self._observation_saver(
+                checked_df, self._rules_for_issue_tracking(checks, custom_check_functions)
+            )
+            if save_observations is not None:
+                save_observations()
 
-        assert checks is not None  # guaranteed: either provided or loaded from checks_location above
         rule_set_fingerprint = (
             compute_rule_set_fingerprint_by_metadata(checks, custom_check_functions) if checks else None
         )
@@ -2237,21 +2372,7 @@ class DQEngine(DQEngineBase):
 
         rules = deserialize_checks(checks, custom_check_functions) if checks else []
         rule_set_fingerprint = compute_rule_set_fingerprint(rules) if rules else None
-        case_sensitive = _read_case_sensitivity_for_array_paths(self.spark, rules)
-        skipped_checks = {
-            rule.rule_fingerprint
-            for rule in rules
-            if DQRuleManager(
-                check=rule,
-                df=checked_df,
-                spark=self.spark,
-                engine_user_metadata=self._engine.engine_user_metadata,
-                run_time_overwrite=self._engine.run_time_overwrite,
-                run_id=self._engine.run_id,
-                eagerly_validate_checks=self._engine.eagerly_validate_checks,
-                case_sensitive=case_sensitive,
-            ).is_skipped
-        }
+        skipped_checks = get_skipped_rule_fingerprints(self._engine, rules, checked_df)
 
         aggregated_df = checked_df.selectExpr(*observer.get_metrics(rules, checked_df, skipped_checks))
         observation = self._build_metrics_observation(
