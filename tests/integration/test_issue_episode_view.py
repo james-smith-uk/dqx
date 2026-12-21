@@ -38,6 +38,7 @@ AFTER_T1 = datetime(2025, 1, 1, 9, 0, 30)
 AFTER_T2 = datetime(2025, 1, 1, 10, 0, 30)
 SHARED_RUN_ID = "run-shared"
 STREAM_RUN_ID = "run-stream"
+NULL_TIME_RUN_ID = "run-null-time"
 
 FP_NAME = "fp_name_not_null_v1"
 FP_NAME_CHANGED = "fp_name_not_null_v2"
@@ -86,7 +87,7 @@ def _metrics_rows(spark: SparkSession, check_metrics_by_run: dict[str, list[dict
     )
 
 
-def _metrics_at(spark: SparkSession, rows: list[tuple[str, datetime, list[dict]]]) -> DataFrame:
+def _metrics_at(spark: SparkSession, rows: list[tuple[str, datetime | None, list[dict]]]) -> DataFrame:
     """Summary metrics: one *check_metrics* row per (run_id, run_time), with the other metrics columns left empty."""
     summary = spark.createDataFrame(
         [(run_id, run_time, json.dumps(entries)) for run_id, run_time, entries in rows],
@@ -381,6 +382,28 @@ def test_fallback_takes_the_earliest_metrics_row_when_none_is_at_or_before_the_r
             ],
         )
     )
+
+    rows = _assert_view_matches_episodes(spark, make_episode_view, history, metrics)
+
+    assert [(row["check_name"], row["resolution_reason"]) for row in rows] == [(NAME_CHECK, "PASSED")]
+
+
+def test_null_metrics_run_time_resolves_through_the_fallback(spark, make_issue_table, make_episode_view):
+    """
+    Metrics written before run times were shared can have a null run_time. Such a row is never at or before a
+    version, so it is the earliest row of its run_id. The null-safe match still resolves the check name and the closing
+    rule set, so the episode is PASSED with its check name.
+    """
+    history = make_issue_table(
+        df=spark.createDataFrame(
+            [
+                _version(1, [FP_NAME], NULL_TIME_RUN_ID, T1, T2),
+                _version(1, [], NULL_TIME_RUN_ID, T2, None),
+            ],
+            ISSUE_HISTORY_SCHEMA,
+        )
+    )
+    metrics = make_issue_table(df=_metrics_at(spark, [(NULL_TIME_RUN_ID, None, [_entry(NAME_CHECK, FP_NAME)])]))
 
     rows = _assert_view_matches_episodes(spark, make_episode_view, history, metrics)
 

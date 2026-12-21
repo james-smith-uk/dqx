@@ -71,21 +71,33 @@ run_refs AS (
   SELECT `resolved_run_id` AS `_dqx_ref_run_id`, `valid_to` AS `_dqx_ref_time` FROM episodes
   WHERE `resolved_run_id` IS NOT NULL
 ),
-metrics_times AS (
-  SELECT DISTINCT `run_id` AS `_dqx_ref_run_id`, `run_time` AS `_dqx_metrics_time` FROM check_entries
+resolution_points AS (
+  SELECT DISTINCT `run_id` AS `_dqx_ref_run_id`, `run_time` AS `_dqx_point_time`, 0 AS `_dqx_point_kind`,
+    `run_time` AS `_dqx_metrics_time`
+  FROM check_entries
+  UNION ALL
+  SELECT `_dqx_ref_run_id`, `_dqx_ref_time` AS `_dqx_point_time`, 1 AS `_dqx_point_kind`,
+    CAST(NULL AS TIMESTAMP) AS `_dqx_metrics_time`
+  FROM run_refs
+),
+as_of AS (
+  SELECT `_dqx_ref_run_id`, `_dqx_point_time`, `_dqx_point_kind`,
+    last(`_dqx_metrics_time`, true) OVER (PARTITION BY `_dqx_ref_run_id` ORDER BY `_dqx_point_time`, `_dqx_point_kind`
+      ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS `_dqx_as_of_time`,
+    first(`_dqx_metrics_time`) OVER (PARTITION BY `_dqx_ref_run_id` ORDER BY `_dqx_point_kind`, `_dqx_metrics_time`
+      ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS `_dqx_earliest_time`
+  FROM resolution_points
 ),
 resolved_times AS (
-  SELECT r.`_dqx_ref_run_id`, r.`_dqx_ref_time`,
-    coalesce(max(CASE WHEN m.`_dqx_metrics_time` <= r.`_dqx_ref_time` THEN m.`_dqx_metrics_time` END), min(m.`_dqx_metrics_time`))
-      AS `_dqx_resolved_time`
-  FROM run_refs r
-  JOIN metrics_times m ON m.`_dqx_ref_run_id` = r.`_dqx_ref_run_id`
-  GROUP BY r.`_dqx_ref_run_id`, r.`_dqx_ref_time`
+  SELECT `_dqx_ref_run_id`, `_dqx_point_time` AS `_dqx_ref_time`,
+    coalesce(`_dqx_as_of_time`, `_dqx_earliest_time`) AS `_dqx_resolved_time`
+  FROM as_of
+  WHERE `_dqx_point_kind` = 1
 ),
 rule_sets AS (
   SELECT t.`_dqx_ref_run_id`, t.`_dqx_ref_time`, c.`rule_fingerprint`, c.`check_name`
   FROM resolved_times t
-  JOIN check_entries c ON c.`run_id` = t.`_dqx_ref_run_id` AND c.`run_time` = t.`_dqx_resolved_time`
+  JOIN check_entries c ON c.`run_id` = t.`_dqx_ref_run_id` AND c.`run_time` <=> t.`_dqx_resolved_time`
 ),
 named AS (
   SELECT e.`order_id`, e.`rule_fingerprint`, e.`_dqx_episode_no`, e.`valid_from`, e.`valid_to`,

@@ -53,6 +53,15 @@ _REF_RUN_ID = "_dqx_ref_run_id"
 _REF_TIME = "_dqx_ref_time"
 _METRICS_TIME = "_dqx_metrics_time"
 _RESOLVED_TIME = "_dqx_resolved_time"
+# Points of the as-of resolution: metrics times and references of one run_id, sorted by time.
+_POINT_TIME = "_dqx_point_time"
+_POINT_KIND = "_dqx_point_kind"
+_AS_OF_TIME = "_dqx_as_of_time"
+_EARLIEST_TIME = "_dqx_earliest_time"
+_METRICS_POINT = 0
+_REF_POINT = 1
+_ENTRY_RUN_ID = "_dqx_entry_run_id"
+_ENTRY_TIME = "_dqx_entry_time"
 _CLOSING_RUN_ID = "_dqx_closing_run_id"
 _CLOSING_TIME = "_dqx_closing_time"
 _CLOSING_FINGERPRINT = "_dqx_closing_fingerprint"
@@ -73,6 +82,10 @@ def build_issue_episodes(history_df: DataFrame, metrics_df: DataFrame, config: I
     and metrics tables written before the run time was shared. The rule set of the opening run gives the check name,
     and the rule set of the closing run (the successor version's run) decides between PASSED, RULE_CHANGED and
     RULE_REMOVED.
+
+    The identity of a metrics run is (*run_id*, *run_time*). Two saves made with the same engine and the same
+    *run_time_overwrite* share both values and merge their rule sets, so they cannot be told apart here. Issue tracking
+    avoids this because each dataset gets its own engine and *run_id*.
 
     Args:
         history_df: The issue history table (key columns, *failed_fingerprints*, *run_id*, *run_time*,
@@ -294,10 +307,13 @@ def _rule_sets_for_refs(refs: DataFrame, entries: DataFrame) -> DataFrame:
     """
     Resolves the rule set of each run reference from the metrics entries, by (run_id, run_time).
 
-    For a reference, the metrics run time is the greatest run time at or before the reference's run time among the
-    metrics rows of its run_id. When there is none, it is the earliest run time of that run_id. An exact match is
-    therefore always chosen when one exists, and the other cases are the fallback described in *build_issue_episodes*.
-    A reference whose run_id has no metrics row gets no rule set.
+    The metrics run time of a reference is the last metrics run time at or before the reference's run time, among the
+    metrics rows of its run_id. Metrics rows sort before references at equal times, so an exact match is chosen.
+    When there is none, it is the earliest metrics run time of that run_id, where a null run time sorts first. The
+    metrics run times and the references of all run_ids are sorted once, in one window pass per run_id, so the cost is
+    not quadratic in the number of metrics rows of a streaming run. The rule set is matched with null-safe equality, so
+    metrics rows with a null run time resolve through the same rule. A reference whose run_id has no metrics row gets
+    no rule set.
 
     Args:
         refs: Run references, see *_episode_run_refs*.
@@ -306,27 +322,51 @@ def _rule_sets_for_refs(refs: DataFrame, entries: DataFrame) -> DataFrame:
     Returns:
         Columns *_dqx_ref_run_id*, *_dqx_ref_time*, *rule_fingerprint* and *check_name*: the rule set of each reference.
     """
-    metrics_times = entries.select(
-        F.col(_METRICS_RUN_ID_COLUMN).alias(_REF_RUN_ID),
-        F.col(_METRICS_RUN_TIME_COLUMN).alias(_METRICS_TIME),
-    ).distinct()
-    resolved_times = (
-        refs.join(metrics_times, [_REF_RUN_ID])
-        .groupBy(_REF_RUN_ID, _REF_TIME)
-        .agg(
-            F.coalesce(
-                F.max(F.when(F.col(_METRICS_TIME) <= F.col(_REF_TIME), F.col(_METRICS_TIME))),
-                F.min(F.col(_METRICS_TIME)),
-            ).alias(_RESOLVED_TIME)
+    metrics_points = (
+        entries.select(
+            F.col(_METRICS_RUN_ID_COLUMN).alias(_REF_RUN_ID),
+            F.col(_METRICS_RUN_TIME_COLUMN).alias(_POINT_TIME),
+        )
+        .distinct()
+        .withColumn(_POINT_KIND, F.lit(_METRICS_POINT))
+        .withColumn(_METRICS_TIME, F.col(_POINT_TIME))
+    )
+    reference_points = (
+        refs.select(F.col(_REF_RUN_ID), F.col(_REF_TIME).alias(_POINT_TIME))
+        .withColumn(_POINT_KIND, F.lit(_REF_POINT))
+        .withColumn(_METRICS_TIME, F.lit(None).cast("timestamp"))
+    )
+    as_of_window = (
+        Window.partitionBy(_REF_RUN_ID)
+        .orderBy(_POINT_TIME, _POINT_KIND)
+        .rowsBetween(Window.unboundedPreceding, Window.currentRow)
+    )
+    earliest_window = (
+        Window.partitionBy(_REF_RUN_ID)
+        .orderBy(_POINT_KIND, _METRICS_TIME)
+        .rowsBetween(Window.unboundedPreceding, Window.unboundedFollowing)
+    )
+    resolved = (
+        metrics_points.unionByName(reference_points)
+        .withColumn(_AS_OF_TIME, F.last(_METRICS_TIME, ignorenulls=True).over(as_of_window))
+        .withColumn(_EARLIEST_TIME, F.first(_METRICS_TIME).over(earliest_window))
+        .filter(F.col(_POINT_KIND) == _REF_POINT)
+        .select(
+            F.col(_REF_RUN_ID),
+            F.col(_POINT_TIME).alias(_REF_TIME),
+            F.coalesce(F.col(_AS_OF_TIME), F.col(_EARLIEST_TIME)).alias(_RESOLVED_TIME),
         )
     )
-    entries_by_reference = entries.select(
-        F.col(_METRICS_RUN_ID_COLUMN).alias(_REF_RUN_ID),
-        F.col(_METRICS_RUN_TIME_COLUMN).alias(_RESOLVED_TIME),
+    entries_by_time = entries.select(
+        F.col(_METRICS_RUN_ID_COLUMN).alias(_ENTRY_RUN_ID),
+        F.col(_METRICS_RUN_TIME_COLUMN).alias(_ENTRY_TIME),
         F.col(EPISODE_RULE_FINGERPRINT_COLUMN),
         F.col(EPISODE_CHECK_NAME_COLUMN),
     )
-    return resolved_times.join(entries_by_reference, [_REF_RUN_ID, _RESOLVED_TIME]).select(
+    same_metrics_row = (F.col(_REF_RUN_ID) == F.col(_ENTRY_RUN_ID)) & F.col(_RESOLVED_TIME).eqNullSafe(
+        F.col(_ENTRY_TIME)
+    )
+    return resolved.join(entries_by_time, same_metrics_row).select(
         _REF_RUN_ID,
         _REF_TIME,
         EPISODE_RULE_FINGERPRINT_COLUMN,
@@ -397,6 +437,10 @@ def _episode_view_identifiers(config: IssueTrackingConfig, metrics_location: str
         "ref_time": quote_column_name(_REF_TIME),
         "metrics_time": quote_column_name(_METRICS_TIME),
         "resolved_time": quote_column_name(_RESOLVED_TIME),
+        "point_time": quote_column_name(_POINT_TIME),
+        "point_kind": quote_column_name(_POINT_KIND),
+        "as_of_time": quote_column_name(_AS_OF_TIME),
+        "earliest_time": quote_column_name(_EARLIEST_TIME),
         "fingerprint": fingerprint,
         "check_name": quote_column_name(EPISODE_CHECK_NAME_COLUMN),
         "latest_check_name": quote_column_name(_LATEST_CHECK_NAME),
@@ -493,21 +537,33 @@ run_refs AS (
   SELECT {resolved_run_id} AS {ref_run_id}, {valid_to} AS {ref_time} FROM episodes
   WHERE {resolved_run_id} IS NOT NULL
 ),
-metrics_times AS (
-  SELECT DISTINCT {run_id} AS {ref_run_id}, {run_time} AS {metrics_time} FROM check_entries
+resolution_points AS (
+  SELECT DISTINCT {run_id} AS {ref_run_id}, {run_time} AS {point_time}, 0 AS {point_kind},
+    {run_time} AS {metrics_time}
+  FROM check_entries
+  UNION ALL
+  SELECT {ref_run_id}, {ref_time} AS {point_time}, 1 AS {point_kind},
+    CAST(NULL AS TIMESTAMP) AS {metrics_time}
+  FROM run_refs
+),
+as_of AS (
+  SELECT {ref_run_id}, {point_time}, {point_kind},
+    last({metrics_time}, true) OVER (PARTITION BY {ref_run_id} ORDER BY {point_time}, {point_kind}
+      ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS {as_of_time},
+    first({metrics_time}) OVER (PARTITION BY {ref_run_id} ORDER BY {point_kind}, {metrics_time}
+      ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS {earliest_time}
+  FROM resolution_points
 ),
 resolved_times AS (
-  SELECT r.{ref_run_id}, r.{ref_time},
-    coalesce(max(CASE WHEN m.{metrics_time} <= r.{ref_time} THEN m.{metrics_time} END), min(m.{metrics_time}))
-      AS {resolved_time}
-  FROM run_refs r
-  JOIN metrics_times m ON m.{ref_run_id} = r.{ref_run_id}
-  GROUP BY r.{ref_run_id}, r.{ref_time}
+  SELECT {ref_run_id}, {point_time} AS {ref_time},
+    coalesce({as_of_time}, {earliest_time}) AS {resolved_time}
+  FROM as_of
+  WHERE {point_kind} = 1
 ),
 rule_sets AS (
   SELECT t.{ref_run_id}, t.{ref_time}, c.{fingerprint}, c.{check_name}
   FROM resolved_times t
-  JOIN check_entries c ON c.{run_id} = t.{ref_run_id} AND c.{run_time} = t.{resolved_time}
+  JOIN check_entries c ON c.{run_id} = t.{ref_run_id} AND c.{run_time} <=> t.{resolved_time}
 ),
 named AS (
   SELECT {key_list_e}, e.{fingerprint}, e.{episode_no}, e.{valid_from}, e.{valid_to},
