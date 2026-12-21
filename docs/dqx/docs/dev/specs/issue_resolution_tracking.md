@@ -186,10 +186,10 @@ the history table that explodes `failed_fingerprints` and diffs consecutive vers
 
 | Column | Notes |
 |---|---|
-| *key columns*, `rule_fingerprint`, `check_name` | Check name from `check_metrics` in the summary metrics table, joined on `run_id` + `rule_fingerprint` |
+| *key columns*, `rule_fingerprint`, `check_name` | Check name from `check_metrics` in the summary metrics table. The rule set of the opening run is joined on (`run_id`, `run_time`) of the version that opened the episode, with an as-of fallback: the last metrics row of that `run_id` at or before the version's `run_time`, else the earliest one. `run_id` is fixed per engine and per streaming query, so `run_id` alone cannot identify a run |
 | `valid_from`, `valid_to`, `is_current` | Episode interval; `valid_to` null while open |
 | `opened_run_id`, `resolved_run_id` | |
-| `resolution_reason` | `PASSED` (key evaluated, check not skipped, not failing); `ROW_DELETED`; `RULE_CHANGED` (same check name, new fingerprint); `RULE_REMOVED` (check absent from the closing run's rule set). The closing run's rule set comes from the metrics table via `resolved_run_id` |
+| `resolution_reason` | `PASSED` (key evaluated, check not skipped, not failing); `ROW_DELETED`; `RULE_CHANGED` (same check name, new fingerprint); `RULE_REMOVED` (check absent from the closing run's rule set). The closing run's rule set comes from the metrics table, joined on (`resolved_run_id`, `valid_to`) with the same as-of fallback |
 
 Skipped checks carry the previous state forward and never close an episode.
 
