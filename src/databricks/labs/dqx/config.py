@@ -186,26 +186,35 @@ class IssueTrackingConfig:
     warehouse_id: str | None = None
 
     def __post_init__(self) -> None:
-        """
-        Validates the issue tracking configuration.
+        """Validates the configuration when it is constructed. See *validate* for the rules."""
+        self.validate()
 
-        Column names are compared case-insensitively, as Spark resolves them by default. The observations table
-        must use append mode, because observations are only ever appended.
+    def validate(self) -> None:
+        """
+        Validates the issue tracking configuration as it is now.
+
+        The configuration is mutable, so the builders call this again on the current values. Column names are
+        compared case-insensitively, as Spark resolves them by default. The observations table must use append
+        mode, because observations are only ever appended.
 
         Raises:
             InvalidConfigError: If a key, the sequence column, a table location, the observations mode, the
-                refresh interval or the retention period is invalid.
+                warehouse id, the refresh interval or the retention period is invalid.
             UnsafeSqlQueryError: If *apply_as_deletes* is not a safe SQL predicate.
         """
         self._validate_keys()
         self._validate_tables()
         self._validate_apply_as_deletes()
         self._validate_refresh_interval()
+        if self.warehouse_id is not None and not self.warehouse_id.strip():
+            raise InvalidConfigError("Issue tracking warehouse_id must not be blank when set.")
         if self.observation_retention_days <= 0:
             raise InvalidConfigError("Issue tracking observation_retention_days must be greater than zero.")
 
     def _validate_keys(self) -> None:
         """Checks the key columns and the sequence column against each other and the reserved names."""
+        if not isinstance(self.keys, list) or not all(isinstance(key, str) for key in self.keys):
+            raise InvalidConfigError("Issue tracking keys must be a list of column names.")
         if not self.keys:
             raise InvalidConfigError("Issue tracking requires at least one key column.")
         for key in self.keys:
@@ -219,6 +228,8 @@ class IssueTrackingConfig:
             raise InvalidConfigError(f"Issue tracking key columns use reserved names: {reserved_keys}.")
         if self.sequence_by is None:
             return
+        if not self.sequence_by.strip():
+            raise InvalidConfigError("Issue tracking sequence_by must not be blank when set.")
         sequence_lower = self.sequence_by.lower()
         if sequence_lower in _RESERVED_OBSERVATION_COLUMNS_LOWER:
             raise InvalidConfigError(f"Issue tracking sequence_by column uses a reserved name: {self.sequence_by}.")
@@ -270,7 +281,7 @@ def _same_table(first: str, second: str) -> bool:
 _RESERVED_OBSERVATION_COLUMNS_LOWER = frozenset(name.lower() for name in OBSERVATION_RESERVED_COLUMNS)
 
 # A refresh interval such as "5 MINUTES" or "1 HOUR": a positive count and a MINUTE(S) or HOUR(S) unit.
-_REFRESH_INTERVAL_PATTERN = re.compile(r"(?P<amount>[0-9]+) (?:MINUTE|MINUTES|HOUR|HOURS)")
+_REFRESH_INTERVAL_PATTERN = re.compile(r"(?P<amount>[0-9]{1,6}) (?:MINUTE|MINUTES|HOUR|HOURS)")
 
 
 @dataclass

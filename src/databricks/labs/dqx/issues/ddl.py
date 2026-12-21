@@ -18,7 +18,12 @@ def build_history_ddl(config: IssueTrackingConfig) -> str:
 
     Returns:
         The statement, with every identifier validated and quoted.
+
+    Raises:
+        InvalidConfigError: If the current values of *config* are invalid, for example after a field was changed.
+        UnsafeSqlQueryError: If *config.apply_as_deletes* is not a safe SQL predicate.
     """
+    config.validate()
     keys = ", ".join(quote_column_name(key) for key in config.keys)
     # The interval was validated by IssueTrackingConfig, so it is re-emitted as a count and a unit only.
     amount, unit = config.refresh_interval.split(" ", 1)
@@ -57,6 +62,11 @@ def build_refresh_sql(config: IssueTrackingConfig, run_async: bool = False) -> s
 
     Returns:
         The statement.
+
+    Raises:
+        InvalidConfigError: If the current values of *config* are invalid, for example after a field was changed.
+        UnsafeSqlQueryError: If *config.apply_as_deletes* is not a safe SQL predicate.
     """
+    config.validate()
     statement = f"REFRESH STREAMING TABLE {quote_table_name(config.history_location)}"
     return f"{statement} ASYNC" if run_async else statement
