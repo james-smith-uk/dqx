@@ -35,19 +35,6 @@ SOURCE_TRACE_COLUMNS = (
 HISTORY_START_AT_COLUMN = "__START_AT"
 HISTORY_END_AT_COLUMN = "__END_AT"
 
-# Names a declared key column (or the sequence_by column) must not use.
-OBSERVATION_RESERVED_COLUMNS = frozenset(
-    {
-        FAILED_FINGERPRINTS_COLUMN,
-        RUN_ID_COLUMN,
-        RUN_TIME_COLUMN,
-        IS_DELETE_COLUMN,
-        HISTORY_START_AT_COLUMN,
-        HISTORY_END_AT_COLUMN,
-        *SOURCE_TRACE_COLUMNS,
-    }
-)
-
 # Per-check episode columns (spec section 5.3), in addition to the key columns.
 EPISODE_RULE_FINGERPRINT_COLUMN = "rule_fingerprint"
 EPISODE_CHECK_NAME_COLUMN = "check_name"
@@ -57,6 +44,28 @@ EPISODE_IS_CURRENT_COLUMN = "is_current"
 EPISODE_OPENED_RUN_ID_COLUMN = "opened_run_id"
 EPISODE_RESOLVED_RUN_ID_COLUMN = "resolved_run_id"
 EPISODE_RESOLUTION_REASON_COLUMN = "resolution_reason"
+
+# Names a declared key column (or the sequence_by column) must not use: they would collide with observation,
+# history or episode columns.
+OBSERVATION_RESERVED_COLUMNS = frozenset(
+    {
+        FAILED_FINGERPRINTS_COLUMN,
+        RUN_ID_COLUMN,
+        RUN_TIME_COLUMN,
+        IS_DELETE_COLUMN,
+        HISTORY_START_AT_COLUMN,
+        HISTORY_END_AT_COLUMN,
+        *SOURCE_TRACE_COLUMNS,
+        EPISODE_RULE_FINGERPRINT_COLUMN,
+        EPISODE_CHECK_NAME_COLUMN,
+        EPISODE_VALID_FROM_COLUMN,
+        EPISODE_VALID_TO_COLUMN,
+        EPISODE_IS_CURRENT_COLUMN,
+        EPISODE_OPENED_RUN_ID_COLUMN,
+        EPISODE_RESOLVED_RUN_ID_COLUMN,
+        EPISODE_RESOLUTION_REASON_COLUMN,
+    }
+)
 
 RESOLUTION_PASSED = "PASSED"
 RESOLUTION_ROW_DELETED = "ROW_DELETED"
