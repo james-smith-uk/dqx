@@ -3,13 +3,13 @@ title: Issue Tracking
 sidebar_position: 310.5
 ---
 
-import { AvailableSinceVersion, FeatureLifecycleStage, FeatureTags } from '@site/src/components/FeatureTags';
+import { FeatureLifecycleStage, FeatureTags } from '@site/src/components/FeatureTags';
 
 # Issue Tracking
 
+{/* Add <AvailableSinceVersion version="..." heading={false} /> once the release version is known. */}
 <FeatureTags>
   <FeatureLifecycleStage stage="beta" heading={false} />
-  <AvailableSinceVersion version="0.19.0" heading={false} />
 </FeatureTags>
 
 Summary metrics tell you how many rows failed a check on each run. Issue tracking records what happens to each issue afterwards, per row and per check. It answers:
