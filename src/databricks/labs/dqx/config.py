@@ -28,6 +28,7 @@ __all__ = [
     "RunConfig",
     "InputConfig",
     "OutputConfig",
+    "IssueTrackingConfig",
     "ExtraParams",
     "ProfilerConfig",
     "LLMModelConfig",
@@ -147,6 +148,41 @@ class OutputConfig:
                 elif value.lower() == 'false':
                     self.trigger[key] = False
                 # Otherwise keep it as a string (e.g., "10 seconds" for processingTime)
+
+
+@dataclass
+class IssueTrackingConfig:
+    """
+    Configuration for row-level issue resolution tracking (beta).
+
+    DQX appends change-only issue observations to *observations_config* at check time, and an AUTO CDC streaming
+    table at *history_location* turns them into an SCD Type 2 history per key. Requires a metrics observer and a
+    summary metrics table (*metrics_config*).
+
+    Attributes:
+        keys: Primary-key columns of the checked dataset. Copied as flat top-level columns into observations.
+        observations_config: Table the observations are appended to. Always written in append mode.
+        history_location: Three-part Unity Catalog name of the SCD Type 2 history streaming table.
+        apply_as_deletes: Optional SQL predicate over the input rows that marks a record as a delete.
+        sequence_by: Optional input column that orders several records for one key within a run.
+        trace_source_rows: Whether to capture source-row metadata in observations for traceability.
+        track_warnings: Whether checks with *warn* criticality are tracked, in addition to *error*.
+        observation_retention_days: How long observations are kept before the retention step removes them.
+        refresh_interval: Minimum interval between event-driven history refreshes, e.g. "5 MINUTES".
+        warehouse_id: SQL warehouse used to create and refresh the history table. When not set, DQX uses
+            *spark.sql* on serverless compute.
+    """
+
+    keys: list[str]
+    observations_config: OutputConfig
+    history_location: str
+    apply_as_deletes: str | None = None
+    sequence_by: str | None = None
+    trace_source_rows: bool = False
+    track_warnings: bool = True
+    observation_retention_days: int = 90
+    refresh_interval: str = "5 MINUTES"
+    warehouse_id: str | None = None
 
 
 @dataclass
