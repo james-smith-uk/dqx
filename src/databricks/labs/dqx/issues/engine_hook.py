@@ -1,17 +1,27 @@
-"""Batch save hook that appends issue observations and creates the history table on first use (spec section 5.5)."""
+"""Save hooks that append issue observations and create the history table on first use (spec section 5.5).
+
+*save_issue_observations* serves batch saves and has a workspace client through the issue history.
+*save_issue_observations_micro_batch* serves streaming saves. Spark Connect serializes the *foreachBatch* function,
+so it can hold no workspace client or engine, and works from picklable arguments and the Spark session of the batch.
+"""
 
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import pyspark.sql.functions as F
-from pyspark.sql import DataFrame
+from pyspark.errors import PySparkException
+from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql.types import StructField
 
 from databricks.labs.dqx.config import IssueTrackingConfig
+from databricks.labs.dqx.errors import ComputationError
 from databricks.labs.dqx.io import save_dataframe_as_table
-from databricks.labs.dqx.issues.history import DQIssueHistory, IssueHistoryBusyError
+from databricks.labs.dqx.issues.ddl import build_history_ddl
+from databricks.labs.dqx.issues.history import DQIssueHistory, IssueHistoryBusyError, is_busy_message
 from databricks.labs.dqx.issues.observations import build_issue_observations
+from databricks.labs.dqx.issues.open_issues import read_open_issues
 from databricks.labs.dqx.rule import DQRule
+from databricks.labs.dqx.schema.issue_tracking_schema import build_observation_schema
 from databricks.labs.dqx.sql_utils import quote_column_name
 from databricks.labs.dqx.telemetry import log_telemetry
 from databricks.labs.dqx.utils import table_exists
@@ -83,3 +93,100 @@ def _key_and_sequence_fields(
     key_fields = list(schema.fields[: len(config.keys)])
     sequence_field = schema.fields[len(config.keys)] if config.sequence_by is not None else None
     return key_fields, sequence_field
+
+
+def server_run_time(spark: SparkSession) -> datetime:
+    """Returns the current time of the Spark server, as a timezone-aware UTC datetime.
+
+    Args:
+        spark: Spark session whose server clock is read.
+
+    Returns:
+        The server time, as the run time of the observations written for a batch or micro-batch.
+
+    Raises:
+        ComputationError: If the server time cannot be read.
+    """
+    server_time = spark.range(1).select(F.unix_micros(F.current_timestamp())).first()
+    if server_time is None:
+        raise ComputationError("Could not read the current time of the Spark server.")
+    return datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=server_time[0])
+
+
+def save_issue_observations_micro_batch(
+    batch_df: DataFrame,
+    _batch_id: int,
+    *,
+    config: IssueTrackingConfig,
+    checks: list[DQRule],
+    skipped_fingerprints: frozenset[str],
+    run_id: str,
+    errors_column: str,
+    warnings_column: str,
+) -> None:
+    """
+    Appends the issue observations of one streaming micro-batch and creates the history table when it is missing.
+
+    This is the *foreachBatch* function of a streaming save, so it takes only picklable arguments: no workspace client,
+    engine or issue history. Its steps match *save_issue_observations*: the observations table is ensured, the open
+    issues are read, the observations are built and appended, and then the history table is created on first use.
+    The run time is the Spark server time of the micro-batch. The history is created through *spark.sql*, which is
+    the path for issue tracking without a SQL warehouse. A history table that is busy is logged and skipped, because
+    a later micro-batch creates it.
+
+    Args:
+        batch_df: The checked micro-batch, with the result columns of the applied checks.
+        config: Issue tracking configuration of the dataset.
+        checks: The checks applied to produce *batch_df*.
+        skipped_fingerprints: Rule fingerprints of the checks skipped in this run.
+        run_id: Run identifier of the streaming run, the same for every micro-batch.
+        errors_column: Name of the errors result column.
+        warnings_column: Name of the warnings result column.
+    """
+    spark = batch_df.sparkSession
+    run_time = server_run_time(spark)
+    if not table_exists(spark, config.observations_config.location):
+        key_fields, sequence_field = _key_and_sequence_fields(batch_df, config)
+        _ensure_observations_table(spark, config, key_fields, sequence_field)
+
+    observations = build_issue_observations(
+        batch_df,
+        config,
+        checks,
+        read_open_issues(spark, config),
+        run_id,
+        run_time,
+        skipped_fingerprints,
+        errors_column=errors_column,
+        warnings_column=warnings_column,
+    )
+    save_dataframe_as_table(observations, config.observations_config)
+
+    if not table_exists(spark, config.history_location):
+        _create_history_on_spark(spark, config)
+
+
+def _ensure_observations_table(
+    spark: SparkSession,
+    config: IssueTrackingConfig,
+    key_fields: list[StructField],
+    sequence_field: StructField | None,
+) -> None:
+    """Creates the empty observations table, the same way *DQIssueHistory.ensure_observations_table* does."""
+    schema = build_observation_schema(
+        key_fields,
+        sequence_field,
+        include_delete=config.apply_as_deletes is not None,
+        trace_source_rows=config.trace_source_rows,
+    )
+    save_dataframe_as_table(spark.createDataFrame([], schema), config.observations_config)
+
+
+def _create_history_on_spark(spark: SparkSession, config: IssueTrackingConfig) -> None:
+    """Creates the history streaming table through *spark.sql*, logging rather than raising when it is busy."""
+    try:
+        spark.sql(build_history_ddl(config))
+    except PySparkException as error:
+        if not is_busy_message(str(error)):
+            raise
+        logger.warning("Issue history table is busy; a later micro-batch creates it.")

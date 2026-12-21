@@ -39,8 +39,15 @@ class IssueHistoryBusyError(ComputationError):
     """Raised when the issue history table is already being refreshed, so the statement did not run."""
 
 
-def _is_busy_message(message: str) -> bool:
-    """Returns whether an error message reports that the streaming table is already being refreshed."""
+def is_busy_message(message: str) -> bool:
+    """Returns whether an error message reports that the streaming table is already being refreshed.
+
+    Args:
+        message: Error message of a history statement, from *spark.sql* or the Statement Execution API.
+
+    Returns:
+        True if the message reports a busy history table, False otherwise.
+    """
     return any(marker in message for marker in _BUSY_MESSAGE_MARKERS)
 
 
@@ -201,7 +208,7 @@ class DQIssueHistory:
         try:
             self.spark.sql(statement)
         except PySparkException as error:
-            if _is_busy_message(str(error)):
+            if is_busy_message(str(error)):
                 raise IssueHistoryBusyError("Issue history table is already being refreshed.") from error
             raise
 
@@ -271,7 +278,7 @@ class DQIssueHistory:
         if status is not None and status.state == StatementState.SUCCEEDED:
             return
         error = status.error if status is not None else None
-        if error is not None and error.message is not None and _is_busy_message(error.message):
+        if error is not None and error.message is not None and is_busy_message(error.message):
             raise IssueHistoryBusyError("Issue history table is already being refreshed.")
         state = status.state.value if status is not None and status.state is not None else "UNKNOWN"
         error_code = error.error_code.value if error is not None and error.error_code is not None else "NONE"

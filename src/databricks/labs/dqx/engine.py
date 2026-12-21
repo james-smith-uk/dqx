@@ -8,8 +8,8 @@ import re
 import sys
 from concurrent import futures
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
-from functools import cached_property
+from datetime import datetime, timezone
+from functools import cached_property, partial
 from typing import Any, NamedTuple, cast
 from uuid import uuid4
 
@@ -42,6 +42,7 @@ from databricks.labs.dqx.config import (
     ActionEventsConfig,
     TableActionsStorageConfig,
     LakebaseActionsStorageConfig,
+    IssueTrackingConfig,
 )
 from databricks.labs.dqx.check_funcs import RefTableDataFrames, add_dataset_aggregates
 from databricks.labs.dqx.manager import (
@@ -72,7 +73,6 @@ from databricks.labs.dqx.io import read_input_data, save_dataframe_as_table, get
 from databricks.labs.dqx.telemetry import telemetry_logger, log_telemetry, log_dataframe_telemetry, is_dlt_pipeline
 from databricks.sdk import WorkspaceClient
 from databricks.labs.dqx.errors import (
-    ComputationError,
     InvalidCheckError,
     InvalidConfigError,
     InvalidParameterError,
@@ -98,9 +98,16 @@ from databricks.labs.dqx.actions.delivery import WebhookClient
 from databricks.labs.dqx.actions.log_sanitize import sanitize_for_log
 from databricks.labs.dqx.checks_semantic_validator import ChecksSemanticValidator, ChecksSemanticValidationMode
 from databricks.labs.dqx.issues import DQIssueHistory
-from databricks.labs.dqx.issues.engine_hook import save_issue_observations
+from databricks.labs.dqx.issues.engine_hook import (
+    save_issue_observations,
+    save_issue_observations_micro_batch,
+    server_run_time,
+)
 
 logger = logging.getLogger(__name__)
+
+# Spark option that names the checkpoint of a streaming query. Streaming issue tracking requires it.
+_CHECKPOINT_LOCATION_OPTION = "checkpointLocation"
 
 
 class DQEngineCore(DQEngineCoreBase):
@@ -1037,6 +1044,53 @@ def _populate_batch_observation(
         metrics_only_df.count()
 
 
+def observations_query_name(observations_location: str) -> str:
+    """Returns the name of the streaming query that writes the issue observations of a table.
+
+    The name is derived from the observations location, with every character other than a letter, digit or underscore
+    replaced by an underscore, so that the query can be found in *spark.streams*.
+
+    Args:
+        observations_location: Three-part name of the observations table.
+
+    Returns:
+        The query name, *dqx_issue_observations_* followed by the sanitised location.
+    """
+    return "dqx_issue_observations_" + re.sub(r"[^A-Za-z0-9_]", "_", observations_location)
+
+
+def derive_issue_tracking_for_table(
+    template: IssueTrackingConfig,
+    table: str,
+    *,
+    observations_suffix: str,
+    history_suffix: str,
+) -> IssueTrackingConfig:
+    """Returns a copy of an issue tracking template with the observations and history locations derived from a table.
+
+    The keys and the other settings come from the template. The observations table is *table* plus
+    *observations_suffix*, and the history table is *table* plus *history_suffix*, the same way as the output and
+    quarantine tables of a pattern run.
+
+    Args:
+        template: The issue tracking configuration of the pattern run template. Its locations are replaced.
+        table: Name of the matched input table.
+        observations_suffix: Suffix appended to *table* for the observations table.
+        history_suffix: Suffix appended to *table* for the history table.
+
+    Returns:
+        A new *IssueTrackingConfig* for *table*. The template is not changed.
+
+    Raises:
+        InvalidConfigError: If the derived locations are not valid, for example when the two suffixes are equal.
+    """
+    derived = copy.deepcopy(template)
+    derived.observations_config.location = f"{table}{observations_suffix}"
+    derived.history_location = f"{table}{history_suffix}"
+    derived.validate()
+    return derived
+
+
 class DQEngine(DQEngineBase):
     """High-level engine to apply data quality checks and manage IO.
 
@@ -1069,8 +1123,9 @@ class DQEngine(DQEngineBase):
         issue_history: Optional *DQIssueHistory* (beta) for row-level issue resolution tracking, for one dataset. When
             provided, every batch save (*apply_checks_and_save_in_table* / *apply_checks_by_metadata_and_save_in_table*)
             appends the change-only issue observations and creates the history table on first use. Requires an
-            *observer* and *metrics_config* on each save, and batch input. Multi-dataset saves are not supported with
-            an issue history. Concurrent saves of the same dataset are not supported: the observations of one run are
+            *observer* and *metrics_config* on each save. Streaming saves also need a *checkpointLocation* in the
+            observations options, and no *run_time_overwrite*. Multi-dataset saves are not supported with an issue
+            history. Concurrent saves of the same dataset are not supported: the observations of one run are
             computed from the open issues read before the other run's observations are appended. When *None*, no
             observations are written.
     """
@@ -1457,7 +1512,7 @@ class DQEngine(DQEngineBase):
         """Validate that a save can track issues, when the engine has an issue history.
 
         Issue observations are derived from the summary metrics run, so *metrics_config* is required. Streaming input
-        is not supported yet.
+        additionally needs a checkpoint for the observations query and no *run_time_overwrite*.
 
         Args:
             input_config: Source configuration of the save.
@@ -1465,15 +1520,44 @@ class DQEngine(DQEngineBase):
 
         Raises:
             InvalidParameterError: If the engine has an issue history but *metrics_config* is missing, or the input is
-                streaming.
+                streaming without a checkpoint location, or *run_time_overwrite* is set for streaming input.
+            InvalidConfigError: If the environment cannot create or refresh the issue history table.
         """
         if self._issue_history is None:
             return
         if metrics_config is None:
             raise InvalidParameterError("Issue tracking requires 'metrics_config' to be provided")
-        if input_config.is_streaming:
-            raise InvalidParameterError("Issue tracking currently supports batch input; streaming is not supported yet")
         self._issue_history.validate_execution_environment()
+        if input_config.is_streaming:
+            self._validate_streaming_issue_tracking()
+
+    def _validate_streaming_issue_tracking(self) -> None:
+        """Checks what streaming issue tracking needs: a checkpoint, and a run time per micro-batch.
+
+        The history table of a streaming save is created through *spark.sql*, because the micro-batch function runs
+        on the Spark side and cannot use a SQL warehouse, so *warehouse_id* is rejected.
+
+        Raises:
+            InvalidParameterError: If the observations options have no checkpoint location, if *run_time_overwrite* is
+                set (which would give every micro-batch the same run time), or if a *warehouse_id* is configured.
+        """
+        if self._issue_history is None:
+            return
+        if self._engine.run_time_overwrite is not None:
+            raise InvalidParameterError(
+                "run_time_overwrite is not supported for streaming issue tracking: each micro-batch takes its own run time"
+            )
+        config = self._issue_history.config
+        if config.warehouse_id is not None:
+            raise InvalidParameterError(
+                "Streaming issue tracking creates the history table through spark.sql on serverless compute: "
+                "remove warehouse_id from the issue_tracking configuration"
+            )
+        if not any(key.lower() == _CHECKPOINT_LOCATION_OPTION.lower() for key in config.observations_config.options):
+            raise InvalidParameterError(
+                "Streaming issue tracking requires a checkpoint: set "
+                f"'{_CHECKPOINT_LOCATION_OPTION}' in the issue_tracking observations_config options"
+            )
 
     def _validate_no_issue_tracking_for_run_configs(self) -> None:
         """Rejects multi-dataset saves on an engine with an issue history, which is configured per dataset.
@@ -1537,7 +1621,7 @@ class DQEngine(DQEngineBase):
         rules = deserialize_checks(checks, custom_check_functions)
         return self._check_rules_for_save(df, rules, ref_dfs, split=split)
 
-    def _observation_saver(self, applied: _SaveChecks) -> Callable[[], None] | None:
+    def _observation_saver(self, applied: _SaveChecks, *, streaming: bool) -> Callable[[], None] | None:
         """
         Returns the action that saves the issue observations of a batch run, or None when issue tracking is off.
 
@@ -1545,23 +1629,124 @@ class DQEngine(DQEngineBase):
         *SEQUENCE BY* key across runs, so it must not depend on the clock of the client, which can be skewed under
         Databricks Connect. It can differ by seconds from the *run_time* of the summary metrics row of the same run.
 
+        Streaming saves write their observations from a separate query, see *_start_streaming_observations*.
+
         Args:
             applied: The checked DataFrame and the rules and skipped fingerprints of the run.
+            streaming: Whether the save reads a streaming input.
 
         Returns:
-            A callable that appends the observations, or None when the engine has no issue history.
+            A callable that appends the observations, or None when the engine has no issue history or the input streams.
         """
-        if self._issue_history is None:
+        if self._issue_history is None or streaming:
             return None
         run_time = self._engine.run_time_overwrite or self._server_run_time()
         return lambda: self._save_issue_observations(applied.checked_df, applied.rules, applied.skipped, run_time)
 
+    def _start_streaming_observations_or_stop(
+        self,
+        input_config: InputConfig,
+        applied: _SaveChecks,
+        output_config: OutputConfig | None,
+        quarantine_config: OutputConfig | None,
+        *,
+        started_queries: list[StreamingQuery | None],
+    ) -> StreamingQuery | None:
+        """Starts the observations query of a streaming save, or returns None for batch saves.
+
+        If the observations query cannot be started, the output and quarantine queries already started by the save are
+        stopped, so that a failed save does not leave writes running, and the error is raised again.
+
+        Args:
+            input_config: Source configuration of the save.
+            applied: The checked DataFrame and the rules and skipped fingerprints of the run.
+            output_config: Output configuration of the save, if any.
+            quarantine_config: Quarantine configuration of the save, if any.
+            started_queries: The output and quarantine queries already started by the save, None where not started.
+
+        Returns:
+            The observations streaming query, or None for batch saves and saves without issue tracking.
+        """
+        if not input_config.is_streaming:
+            return None
+        try:
+            return self._start_streaming_observations(applied, output_config, quarantine_config)
+        except Exception:
+            for query in started_queries:
+                if query is not None:
+                    query.stop()
+            raise
+
+    def _start_streaming_observations(
+        self,
+        applied: _SaveChecks,
+        output_config: OutputConfig | None,
+        quarantine_config: OutputConfig | None,
+    ) -> StreamingQuery | None:
+        """
+        Starts the streaming query that appends the issue observations of a streaming save.
+
+        The query is separate from the output and quarantine queries. It is named after the observations table (see
+        *observations_query_name*), runs *foreachBatch* with the observations options (which carry the checkpoint) and
+        the observations trigger. Each micro-batch is saved as a batch run, with its own run time from the Spark server
+        clock, so the streaming run keeps one *run_id* for every micro-batch, the same as the summary metrics listener.
+
+        Args:
+            applied: The checked DataFrame and the rules and skipped fingerprints of the run.
+            output_config: Output configuration of the save, if any. Its trigger applies when the observations trigger
+                is empty.
+            quarantine_config: Quarantine configuration of the save, if any. Its trigger applies when neither the
+                observations nor the output trigger is set.
+
+        Returns:
+            The observations streaming query, or None when the engine has no issue history.
+        """
+        if self._issue_history is None:
+            return None
+        config = self._issue_history.config
+        # The micro-batch function is serialized by Spark Connect, so it gets only picklable arguments: no engine,
+        # workspace client or issue history.
+        micro_batch_writer = partial(
+            save_issue_observations_micro_batch,
+            config=config,
+            checks=applied.rules,
+            skipped_fingerprints=applied.skipped,
+            run_id=self._engine.run_id,
+            errors_column=self._engine.result_column_names[ColumnArguments.ERRORS],
+            warnings_column=self._engine.result_column_names[ColumnArguments.WARNINGS],
+        )
+        writer = (
+            applied.checked_df.writeStream.queryName(observations_query_name(config.observations_config.location))
+            .foreachBatch(micro_batch_writer)
+            .options(**config.observations_config.options)
+        )
+        trigger = self._observations_trigger(output_config, quarantine_config)
+        if trigger:
+            logger.info(f"Setting issue observations streaming trigger: {trigger}")
+            # Same typing as the output writer in io.py: the trigger keyword values are str or bool.
+            trigger_options: dict[str, Any] = dict(trigger)
+            writer = writer.trigger(**trigger_options)
+        return writer.start()
+
+    def _observations_trigger(
+        self, output_config: OutputConfig | None, quarantine_config: OutputConfig | None
+    ) -> dict[str, str | bool]:
+        """Returns the trigger of the observations query: its own trigger, else the trigger of the main streaming write.
+
+        The main write is the output, or the quarantine table when there is no output. Returns an empty dict when no
+        trigger applies, which runs the query as fast as possible.
+        """
+        if self._issue_history is None:
+            return {}
+        own_trigger = self._issue_history.config.observations_config.trigger
+        if own_trigger:
+            return own_trigger
+        main_config = output_config if output_config is not None else quarantine_config
+        return main_config.trigger if main_config is not None else {}
+
     def _server_run_time(self) -> datetime:
         """Returns the current time of the Spark server, as a timezone-aware UTC datetime."""
-        server_time = self.spark.range(1).select(F.unix_micros(F.current_timestamp())).first()
-        if server_time is None:
-            raise ComputationError("Could not read the current time of the Spark server.")
-        return datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=server_time[0])
+        return server_run_time(self.spark)
 
     def _save_issue_observations(
         self, checked_df: DataFrame, checks: list[DQRule], skipped_fingerprints: frozenset[str], run_time: datetime
@@ -1690,6 +1875,14 @@ class DQEngine(DQEngineBase):
         If *metrics_config* is provided and the `DQEngine` has a valid `observer`, data quality summary metrics are
         tracked and written using *metrics_config*.
 
+        With an *issue_history*, the change-only issue observations are appended per batch. For streaming input, a
+        separate query appends them per micro-batch with the observations options (which must carry a
+        *checkpointLocation*), so the checkpoint is kept apart from the output and quarantine checkpoints. That query
+        is named after the observations table. With a continuous trigger it runs in the background and must be
+        monitored in *spark.streams*. One-time triggers (*once* or *availableNow*) are awaited, and a failure of the
+        query is raised by the save. Streaming issue tracking evaluates the checks in this second query as well, so a
+        nondeterministic source can make the observations differ from the output.
+
         Args:
             input_config: Input configuration (e.g., table/view or file location and read options).
             output_config: Output configuration (e.g., table name, mode, and write options). Optional when
@@ -1717,8 +1910,8 @@ class DQEngine(DQEngineBase):
             InvalidParameterError: If both *checks* and *checks_location* are not specified, if none of
                 *output_config*, *quarantine_config*, and *metrics_config* are specified, if *metrics_config* is
                 provided while the engine has no observer to collect metrics, or if metrics-only is requested for
-                streaming. When the engine has an *issue_history*, also if *metrics_config* is not provided or the
-                input is streaming.
+                streaming. When the engine has an *issue_history*, also if *metrics_config* is not provided, or if
+                the input is streaming and the issue observations have no checkpoint or *run_time_overwrite* is set.
         """
         logger.info(f"Applying checks to {input_config.location}")
 
@@ -1755,7 +1948,7 @@ class DQEngine(DQEngineBase):
                 output_config,
                 quarantine_config,
                 use_cached_result,
-                after_writes=self._observation_saver(applied),
+                after_writes=self._observation_saver(applied, streaming=input_config.is_streaming),
             )
             target_streaming_query = quarantine_streaming_query
         else:
@@ -1764,9 +1957,20 @@ class DQEngine(DQEngineBase):
             if output_config is None:
                 metrics_only_df = applied.checked_df
             output_streaming_query = self._save_output_and_observations(
-                applied.checked_df, output_config, use_cached_result, self._observation_saver(applied)
+                applied.checked_df,
+                output_config,
+                use_cached_result,
+                self._observation_saver(applied, streaming=input_config.is_streaming),
             )
             target_streaming_query = output_streaming_query
+
+        observations_query = self._start_streaming_observations_or_stop(
+            input_config,
+            applied,
+            output_config,
+            quarantine_config,
+            started_queries=[output_streaming_query, quarantine_streaming_query],
+        )
 
         rule_set_fingerprint = compute_rule_set_fingerprint(checks) if checks else None
 
@@ -1786,7 +1990,14 @@ class DQEngine(DQEngineBase):
             self.spark.streams.addListener(listener)
 
         self._wait_for_one_time_trigger_streaming_queries(
-            output_config, output_streaming_query, quarantine_config, quarantine_streaming_query
+            output_config,
+            output_streaming_query,
+            quarantine_config,
+            quarantine_streaming_query,
+            observations_query=observations_query,
+            observations_trigger=(
+                self._observations_trigger(output_config, quarantine_config) if observations_query is not None else None
+            ),
         )
 
         self._finalize_batch(
@@ -1828,6 +2039,14 @@ class DQEngine(DQEngineBase):
         If *metrics_config* is provided and the `DQEngine` has a valid `observer`, data quality summary metrics are
         tracked and written using *metrics_config*.
 
+        With an *issue_history*, the change-only issue observations are appended per batch. For streaming input, a
+        separate query appends them per micro-batch with the observations options (which must carry a
+        *checkpointLocation*), so the checkpoint is kept apart from the output and quarantine checkpoints. That query
+        is named after the observations table. With a continuous trigger it runs in the background and must be
+        monitored in *spark.streams*. One-time triggers (*once* or *availableNow*) are awaited, and a failure of the
+        query is raised by the save. Streaming issue tracking evaluates the checks in this second query as well, so a
+        nondeterministic source can make the observations differ from the output.
+
         Args:
             input_config: Input configuration (e.g., table/view or file location and read options).
             output_config: Output configuration (e.g., table name, mode, and write options). Optional when
@@ -1862,8 +2081,8 @@ class DQEngine(DQEngineBase):
             InvalidParameterError: If both *checks* and *checks_location* are not specified, if none of
                 *output_config*, *quarantine_config*, and *metrics_config* are specified, if *metrics_config* is
                 provided while the engine has no observer to collect metrics, or if metrics-only is requested for
-                streaming. When the engine has an *issue_history*, also if *metrics_config* is not provided or the
-                input is streaming.
+                streaming. When the engine has an *issue_history*, also if *metrics_config* is not provided, or if
+                the input is streaming and the issue observations have no checkpoint or *run_time_overwrite* is set.
         """
         logger.info(f"Applying checks to {input_config.location}")
 
@@ -1899,7 +2118,7 @@ class DQEngine(DQEngineBase):
                 output_config,
                 quarantine_config,
                 use_cached_result,
-                after_writes=self._observation_saver(applied),
+                after_writes=self._observation_saver(applied, streaming=input_config.is_streaming),
             )
             target_streaming_query = quarantine_streaming_query
         else:
@@ -1908,9 +2127,20 @@ class DQEngine(DQEngineBase):
             if output_config is None:
                 metrics_only_df = applied.checked_df
             output_streaming_query = self._save_output_and_observations(
-                applied.checked_df, output_config, use_cached_result, self._observation_saver(applied)
+                applied.checked_df,
+                output_config,
+                use_cached_result,
+                self._observation_saver(applied, streaming=input_config.is_streaming),
             )
             target_streaming_query = output_streaming_query
+
+        observations_query = self._start_streaming_observations_or_stop(
+            input_config,
+            applied,
+            output_config,
+            quarantine_config,
+            started_queries=[output_streaming_query, quarantine_streaming_query],
+        )
 
         rule_set_fingerprint = (
             compute_rule_set_fingerprint_by_metadata(checks, custom_check_functions) if checks else None
@@ -1932,7 +2162,14 @@ class DQEngine(DQEngineBase):
             self.spark.streams.addListener(listener)
 
         self._wait_for_one_time_trigger_streaming_queries(
-            output_config, output_streaming_query, quarantine_config, quarantine_streaming_query
+            output_config,
+            output_streaming_query,
+            quarantine_config,
+            quarantine_streaming_query,
+            observations_query=observations_query,
+            observations_trigger=(
+                self._observations_trigger(output_config, quarantine_config) if observations_query is not None else None
+            ),
         )
 
         self._finalize_batch(
@@ -1995,6 +2232,8 @@ class DQEngine(DQEngineBase):
         max_parallelism: int | None = os.cpu_count(),
         output_table_suffix: str = "_dq_output",
         quarantine_table_suffix: str = "_dq_quarantine",
+        issue_observations_table_suffix: str = "_dq_issue_observations",
+        issue_history_table_suffix: str = "_dq_issue_history",
     ) -> None:
         """
         Apply data quality checks to tables or views matching a pattern and write the results to output table(s).
@@ -2026,14 +2265,23 @@ class DQEngine(DQEngineBase):
             max_parallelism (int): Maximum number of tables to check in parallel.
             output_table_suffix: Suffix to append to the original table name for the output table.
             quarantine_table_suffix: Suffix to append to the original table name for the quarantine table.
+            issue_observations_table_suffix: Suffix to append to the original table name for the issue observations
+                table, when the template has *issue_tracking*. The template's observations location is replaced.
+            issue_history_table_suffix: Suffix to append to the original table name for the issue history table, when
+                the template has *issue_tracking*. The template's history location is replaced.
 
         Returns:
             None
 
         Raises:
-            InvalidParameterError: If the engine has an issue history, which is configured per dataset.
+            InvalidParameterError: If the engine has an issue history, which is configured per dataset, or if an
+                issue tracking suffix is empty.
         """
         self._validate_no_issue_tracking_for_run_configs()
+        if run_config_template.issue_tracking is not None and not (
+            issue_observations_table_suffix and issue_history_table_suffix
+        ):
+            raise InvalidParameterError("Issue observations and issue history table suffixes cannot be empty.")
         metrics_only = (
             run_config_template.metrics_config is not None
             and run_config_template.output_config is None
@@ -2075,6 +2323,14 @@ class DQEngine(DQEngineBase):
 
             if run_config.quarantine_config:
                 run_config.quarantine_config.location = f"{table}{quarantine_table_suffix}"
+
+            if run_config.issue_tracking is not None:
+                run_config.issue_tracking = derive_issue_tracking_for_table(
+                    run_config.issue_tracking,
+                    table,
+                    observations_suffix=issue_observations_table_suffix,
+                    history_suffix=issue_history_table_suffix,
+                )
 
             run_config.checks_location = (
                 checks_location
@@ -2694,9 +2950,13 @@ class DQEngine(DQEngineBase):
         Args:
             run_config (RunConfig): Specifies the inputs, outputs, and checks file.
 
+        A run configuration with *issue_tracking* is applied through a dedicated engine with its own issue history,
+        observer and actions, so the observations and history of each dataset stay separate under the parallel runner.
+
         Raises:
-            InvalidConfigError: If *input_config* is not provided, or if *output_config*, *quarantine_config*,
-                and *metrics_config* are all missing from the run configuration.
+            InvalidConfigError: If *input_config* is not provided, if *output_config*, *quarantine_config*,
+                and *metrics_config* are all missing from the run configuration, or if *issue_tracking* is set
+                without *metrics_config*.
         """
         if not run_config.input_config:
             raise InvalidConfigError("Input configuration not provided")
@@ -2705,6 +2965,12 @@ class DQEngine(DQEngineBase):
             raise InvalidConfigError(
                 "At least one of 'output_config', 'quarantine_config' or 'metrics_config' must be provided "
                 "in the run configuration"
+            )
+
+        if run_config.issue_tracking is not None and run_config.metrics_config is None:
+            raise InvalidConfigError(
+                f"Issue tracking requires 'metrics_config' in run configuration "
+                f"'{sanitize_for_log(run_config.name)}'"
             )
 
         logger.info(f"Applying checks from {run_config.checks_location} to {run_config.input_config.location}")
@@ -2717,9 +2983,9 @@ class DQEngine(DQEngineBase):
         custom_check_functions = resolve_custom_check_functions_from_path(run_config.custom_check_functions)
         ref_dfs = get_reference_dataframes(self.spark, run_config.reference_tables)
 
-        # Actions are configured per run config via *actions_location*, so a run config with actions is
-        # applied through a dedicated engine carrying that run config's actions, observer, and (optional)
-        # event store. This keeps the shared engine thread-safe under the parallel multi-run-config runner.
+        # Actions and issue tracking are configured per run config, so a run config with either is applied through
+        # a dedicated engine carrying that run config's actions, issue history, observer, and (optional) event store.
+        # This keeps the shared engine thread-safe under the parallel multi-run-config runner.
         engine = self._engine_for_run_config(run_config)
         engine.apply_checks_by_metadata_and_save_in_table(
             checks=checks,
@@ -2735,41 +3001,48 @@ class DQEngine(DQEngineBase):
     def _engine_for_run_config(self, run_config: RunConfig) -> "DQEngine":
         """Return the engine used to apply checks for *run_config*.
 
-        When *run_config.actions_location* is set, this loads that run config's action definitions and
-        returns a dedicated *DQEngine* carrying those actions, a fresh observer, and an optional action
-        event store (from *action_events_location*). Otherwise it returns *self* unchanged.
+        When *run_config.actions_location* is set, this loads that run config's action definitions. When the run
+        config has *issue_tracking*, the engine carries that run config's issue history. Either way the result is a
+        dedicated *DQEngine* with a fresh observer and an optional action event store (from *action_events_location*).
+        Otherwise it returns *self* unchanged.
 
         A dedicated engine is used (rather than mutating *self._actions*) because the multi-run-config
-        runner applies run configs on a thread pool sharing a single engine; per-run-config action state
+        runner applies run configs on a thread pool sharing a single engine; per-run-config action and issue state
         must not leak across threads.
 
         Args:
             run_config: The run configuration being applied.
 
         Returns:
-            *self* when the run config has no actions, otherwise a new *DQEngine* scoped to it.
+            *self* when the run config has no actions and no issue tracking, otherwise a new *DQEngine* scoped to it.
         """
-        if not run_config.actions_location:
+        if not run_config.actions_location and run_config.issue_tracking is None:
             return self
         actions = self._load_actions_for_run_config(run_config)
         return self._build_scoped_engine(run_config, actions)
 
     def _build_scoped_engine(self, run_config: RunConfig, actions: list[DQAction]) -> "DQEngine":
-        """Build a per-run-config *DQEngine* carrying *actions*, a fresh observer, and an event store.
+        """Build a per-run-config *DQEngine* carrying *actions*, the run config's issue history, a fresh observer, and
+        an event store.
 
-        Returns *self* when *actions* is empty (nothing to fire), so no redundant engine is created.
+        Returns *self* when there are no actions and no issue tracking, so no redundant engine is created.
 
         Args:
             run_config: The run configuration being applied.
             actions: The action definitions loaded for this run config.
 
         Returns:
-            A new *DQEngine* scoped to *run_config*, or *self* when *actions* is empty.
+            A new *DQEngine* scoped to *run_config*, or *self* when there is nothing to scope.
         """
-        if not actions:
+        if not actions and run_config.issue_tracking is None:
             return self
         base_observer = self._engine.observer
         observer = DQMetricsObserver(custom_metrics=base_observer.custom_metrics if base_observer else None)
+        issue_history = (
+            DQIssueHistory(self.ws, self.spark, run_config.issue_tracking)
+            if run_config.issue_tracking is not None
+            else None
+        )
         return DQEngine(
             workspace_client=self.ws,
             spark=self.spark,
@@ -2778,6 +3051,7 @@ class DQEngine(DQEngineBase):
             # DQEngine only reads the actions list; the widening from list[DQAction] is safe.
             actions=cast("list[DQAction | dict[str, object]]", actions),
             action_events_config=self._run_config_action_events_config(run_config),
+            issue_history=issue_history,
         )
 
     def _load_actions_for_run_config(self, run_config: RunConfig) -> list[DQAction]:
@@ -2872,8 +3146,23 @@ class DQEngine(DQEngineBase):
         output_query: StreamingQuery | None,
         quarantine_config: OutputConfig | None,
         quarantine_query: StreamingQuery | None,
+        *,
+        observations_query: StreamingQuery | None = None,
+        observations_trigger: dict[str, str | bool] | None = None,
     ) -> None:
+        """Waits for the streaming queries of a save that run with a one-time trigger (*once* or *availableNow*).
+
+        Args:
+            output_config: Output configuration of the save, if any.
+            output_query: Output streaming query, if any.
+            quarantine_config: Quarantine configuration of the save, if any.
+            quarantine_query: Quarantine streaming query, if any.
+            observations_query: Issue observations streaming query, if any.
+            observations_trigger: Trigger of the issue observations query.
+        """
         if output_query and output_config and is_one_time_trigger(output_config.trigger):
             output_query.awaitTermination()
         if quarantine_query and quarantine_config and is_one_time_trigger(quarantine_config.trigger):
             quarantine_query.awaitTermination()
+        if observations_query and is_one_time_trigger(observations_trigger):
+            observations_query.awaitTermination()
