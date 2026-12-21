@@ -1366,3 +1366,15 @@ def test_compute_summary_metrics_reads_case_sensitivity_once_for_all_array_path_
     )
 
     assert _case_sensitivity_reads(conf) == 1
+
+
+def test_dq_engine_reports_skipped_checks_from_the_core_engine(mock_workspace_client, mock_spark):
+    core_engine = create_autospec(DQEngineCore)
+    checked = Mock()
+    core_engine.apply_checks_and_report_skipped.return_value = (checked, frozenset({"skipped-fingerprint"}))
+    engine = DQEngine(mock_workspace_client, mock_spark, engine=core_engine)
+
+    result, skipped = engine.apply_checks_and_report_skipped(Mock(), [])
+
+    assert result is checked
+    assert skipped == frozenset({"skipped-fingerprint"})

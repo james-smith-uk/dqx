@@ -1132,6 +1132,27 @@ class DQEngine(DQEngineBase):
         log_dataframe_telemetry(self.ws, self.spark, df)
         return self._engine.apply_checks(df, checks, ref_dfs)
 
+    @telemetry_logger("engine", "apply_checks_and_report_skipped")
+    def apply_checks_and_report_skipped(
+        self, df: DataFrame, checks: list[DQRule], ref_dfs: dict[str, DataFrame] | None = None
+    ) -> tuple[DataFrame | tuple[DataFrame, Observation], frozenset[str]]:
+        """Apply data quality checks like *apply_checks*, and also report the checks whose evaluation was skipped.
+
+        Useful when building issue observations yourself (e.g. in a *foreachBatch* function or a pipeline
+        *foreach_batch_sink*): pass the skipped fingerprints to *build_issue_observations* so that skipped checks
+        carry their previous state forward.
+
+        Args:
+            df: Input DataFrame to check.
+            checks: List of checks to apply. Each check must be a *DQRule* instance.
+            ref_dfs: Optional reference DataFrames to use in the checks.
+
+        Returns:
+            The result of *apply_checks*, and the rule fingerprints of the checks skipped in this run.
+        """
+        log_dataframe_telemetry(self.ws, self.spark, df)
+        return self._engine.apply_checks_and_report_skipped(df, checks, ref_dfs)
+
     @telemetry_logger("engine", "apply_checks_and_split")
     def apply_checks_and_split(
         self, df: DataFrame, checks: list[DQRule], ref_dfs: dict[str, DataFrame] | None = None
