@@ -938,6 +938,47 @@ def test_tracked_save_takes_run_time_from_the_spark_server_clock(mock_workspace_
     assert save_issue_observations.call_args.kwargs["run_time"] == datetime(2025, 1, 1, 8, tzinfo=timezone.utc)
 
 
+def test_tracked_batch_metrics_row_shares_the_run_time_of_the_observations(
+    mock_workspace_client, mock_spark, monkeypatch
+):
+    engine, _, save_issue_observations = _tracked_save_engine(mock_workspace_client, mock_spark, monkeypatch)
+    save_summary_metrics = Mock()
+    monkeypatch.setattr(engine, "save_summary_metrics", save_summary_metrics)
+    # A batch write returns no streaming query; the helper's default mock would look like one and skip the metrics.
+    monkeypatch.setattr(engine_module, "save_dataframe_as_table", Mock(return_value=None))
+
+    engine.apply_checks_and_save_in_table(
+        input_config=InputConfig(location="catalog.schema.input"),
+        output_config=OutputConfig(location="catalog.schema.output"),
+        checks=[],
+        metrics_config=OutputConfig(location="catalog.schema.metrics"),
+    )
+
+    save_summary_metrics.assert_called_once()
+    assert save_summary_metrics.call_args.kwargs["run_time"] == save_issue_observations.call_args.kwargs["run_time"]
+
+
+def test_metrics_without_issue_tracking_leave_the_run_time_to_the_engine(
+    mock_workspace_client, mock_spark, monkeypatch
+):
+    engine = DQEngine(mock_workspace_client, mock_spark, observer=DQMetricsObserver())
+    observation = Mock()
+    observation.get = {"input_row_count": 2}
+    monkeypatch.setattr(engine, "apply_checks", Mock(return_value=(Mock(), observation)))
+    save_summary_metrics = Mock()
+    monkeypatch.setattr(engine, "save_summary_metrics", save_summary_metrics)
+    monkeypatch.setattr(engine_module, "read_input_data", Mock(return_value=Mock()))
+
+    engine.apply_checks_and_save_in_table(
+        input_config=InputConfig(location="catalog.schema.input"),
+        checks=[],
+        metrics_config=OutputConfig(location="catalog.schema.metrics"),
+    )
+
+    save_summary_metrics.assert_called_once()
+    assert save_summary_metrics.call_args.kwargs["run_time"] is None
+
+
 def test_tracked_non_quarantine_save_caches_checked_data_until_observations_are_saved(
     mock_workspace_client, mock_spark, monkeypatch
 ):
