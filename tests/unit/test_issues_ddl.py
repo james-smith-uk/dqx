@@ -1,4 +1,7 @@
+import pytest
+
 from databricks.labs.dqx.config import OutputConfig
+from databricks.labs.dqx.errors import InvalidConfigError
 from databricks.labs.dqx.issues.ddl import build_history_ddl, build_refresh_sql
 
 OBSERVATIONS = "main.dq.orders_observations"
@@ -74,3 +77,19 @@ def test_refresh_sql_with_async(make_issue_tracking_config):
     assert build_refresh_sql(make_issue_tracking_config(), run_async=True) == (
         "REFRESH STREAMING TABLE `main`.`dq`.`orders_history` ASYNC"
     )
+
+
+def test_history_ddl_rejects_config_changed_after_construction(make_issue_tracking_config):
+    config = make_issue_tracking_config()
+    config.refresh_interval = "5 MINUTES; DROP TABLE x"
+
+    with pytest.raises(InvalidConfigError):
+        build_history_ddl(config)
+
+
+def test_refresh_sql_rejects_config_changed_after_construction(make_issue_tracking_config):
+    config = make_issue_tracking_config()
+    config.refresh_interval = "5 MINUTES; DROP TABLE x"
+
+    with pytest.raises(InvalidConfigError):
+        build_refresh_sql(config)

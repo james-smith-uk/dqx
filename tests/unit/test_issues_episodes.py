@@ -152,3 +152,10 @@ def test_unsafe_history_location_is_rejected_before_building_the_view(history_lo
 def test_episode_view_ddl_rejects_unsafe_metrics_or_view_location(metrics_location: str, view_location: str):
     with pytest.raises(InvalidParameterError):
         build_episode_view_ddl(_config(["order_id"]), metrics_location, view_location)
+
+
+def test_episode_view_ddl_revalidates_a_config_changed_after_construction():
+    config = _config(["order_id"], "main.dq.orders_history")
+    config.history_location = "main.dq.orders; DROP TABLE main.dq.x"
+    with pytest.raises(InvalidConfigError):
+        build_episode_view_ddl(config, "main.dq.metrics", "main.dq.episodes")

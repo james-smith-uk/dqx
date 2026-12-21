@@ -14,7 +14,7 @@ from databricks.sdk.errors import DatabricksError
 from databricks.sdk.service.sql import ExecuteStatementRequestOnWaitTimeout, StatementResponse, StatementState
 
 from databricks.labs.dqx.config import IssueTrackingConfig
-from databricks.labs.dqx.errors import ComputationError, InvalidConfigError
+from databricks.labs.dqx.errors import ComputationError, InvalidConfigError, MissingResourceError
 from databricks.labs.dqx.io import save_dataframe_as_table
 from databricks.labs.dqx.issues import open_issues
 from databricks.labs.dqx.issues.ddl import build_history_ddl, build_refresh_sql
@@ -79,12 +79,21 @@ class DQIssueHistory:
         workspace_client: Workspace client, used for the Statement Execution API and telemetry.
         spark: Spark session.
         config: Issue tracking configuration.
+        environ: Process environment used to detect classic compute. Defaults to *os.environ*.
     """
 
-    def __init__(self, workspace_client: WorkspaceClient, spark: SparkSession, config: IssueTrackingConfig):
+    def __init__(
+        self,
+        workspace_client: WorkspaceClient,
+        spark: SparkSession,
+        config: IssueTrackingConfig,
+        *,
+        environ: Mapping[str, str] | None = None,
+    ):
         self.ws = workspace_client
         self.spark = spark
         self.config = config
+        self.environ: Mapping[str, str] = os.environ if environ is None else environ
 
     def get_ddl(self) -> str:
         """Returns the generated, validated *CREATE OR REFRESH STREAMING TABLE* statement."""
@@ -95,10 +104,20 @@ class DQIssueHistory:
         """
         Creates the history table, or updates its definition if it already exists.
 
+        The observations table must exist first, so that the history table has a source to read from.
+
         Raises:
+            MissingResourceError: If the observations table does not exist yet. Call *ensure_observations_table*
+                first.
             IssueHistoryBusyError: If the table is already being refreshed. The definition is not changed, and the
                 call can be retried once the running refresh has finished.
         """
+        location = self.config.observations_config.location
+        if not table_exists(self.spark, location):
+            raise MissingResourceError(
+                f"Issue tracking observations table {location} does not exist. "
+                "Call ensure_observations_table before creating the history table."
+            )
         self._execute(build_history_ddl(self.config))
 
     @telemetry_logger("issues", "history_refresh")
@@ -160,7 +179,7 @@ class DQIssueHistory:
             ComputationError: If the table is already being refreshed.
             PySparkException: For any other error raised by *spark.sql*.
         """
-        if is_classic_compute(os.environ):
+        if is_classic_compute(self.environ):
             raise InvalidConfigError(
                 "Issue tracking requires serverless compute or a SQL warehouse: set issue_tracking warehouse_id, "
                 "or run on serverless compute. Classic clusters cannot create or refresh streaming tables."
@@ -176,12 +195,13 @@ class DQIssueHistory:
         """
         Runs a statement through the Statement Execution API and waits until it reaches a terminal state.
 
-        If the statement is still running after *STATEMENT_MAX_POLLS* polls, it is cancelled on a best-effort basis.
+        If the statement is still running after *STATEMENT_MAX_POLLS* polls, a cancellation is requested on a
+        best-effort basis.
 
         Raises:
             IssueHistoryBusyError: If the table is already being refreshed.
             ComputationError: If the statement fails, is cancelled, cannot be polled, or does not finish in time. The
-                message carries no statement text.
+                message carries no statement text and says whether the cancellation was requested or failed.
         """
         response = self.ws.statement_execution.execute_statement(
             statement=statement,
@@ -195,19 +215,29 @@ class DQIssueHistory:
             if statement_id is None:
                 raise ComputationError("Issue tracking statement has no id to poll on the SQL warehouse.")
             if polls >= STATEMENT_MAX_POLLS:
-                self._cancel_best_effort(statement_id)
-                raise ComputationError("Issue tracking statement did not finish in time and was cancelled.")
+                cancel_requested = self._cancel_best_effort(statement_id)
+                outcome = "cancellation was requested" if cancel_requested else "the cancel request failed"
+                raise ComputationError(f"Issue tracking statement did not finish in time; {outcome}.")
             time.sleep(STATEMENT_POLL_SECONDS)
             polls += 1
             response = self.ws.statement_execution.get_statement(statement_id)
         self._raise_on_failure(response)
 
-    def _cancel_best_effort(self, statement_id: str) -> None:
-        """Requests cancellation of a warehouse statement. A failed cancellation is logged, not raised."""
+    def _cancel_best_effort(self, statement_id: str) -> bool:
+        """
+        Requests cancellation of a warehouse statement. A failed request is logged, not raised.
+
+        Returns:
+            True if the cancellation request succeeded, False if it raised.
+        """
         try:
             self.ws.statement_execution.cancel_execution(statement_id)
         except DatabricksError as error:
-            logger.warning(f"Could not cancel issue tracking statement {statement_id}: {type(error).__name__}.")
+            logger.warning(
+                f"Could not request cancellation of issue tracking statement {statement_id}: {type(error).__name__}."
+            )
+            return False
+        return True
 
     @staticmethod
     def _is_terminal(response: StatementResponse) -> bool:
