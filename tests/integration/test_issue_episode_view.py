@@ -29,6 +29,15 @@ from tests.integration.conftest import ISSUE_HISTORY_SCHEMA
 T1 = datetime(2025, 1, 1, 9, 0, 0)
 T2 = datetime(2025, 1, 1, 10, 0, 0)
 T3 = datetime(2025, 1, 1, 11, 0, 0)
+# The run time of each run's observations and of its summary metrics row, for the runs of the tests below.
+RUN_TIMES = {"run-1": T1, "run-2": T2, "run-3": T3}
+# Metrics run times that match no history run time, for the fallback cases.
+BEFORE_T1 = datetime(2025, 1, 1, 8, 0, 0)
+BETWEEN_T1_T2 = datetime(2025, 1, 1, 9, 30, 0)
+AFTER_T1 = datetime(2025, 1, 1, 9, 0, 30)
+AFTER_T2 = datetime(2025, 1, 1, 10, 0, 30)
+SHARED_RUN_ID = "run-shared"
+STREAM_RUN_ID = "run-stream"
 
 FP_NAME = "fp_name_not_null_v1"
 FP_NAME_CHANGED = "fp_name_not_null_v2"
@@ -71,14 +80,21 @@ def _entry(check_name: str, fingerprint: str) -> dict:
 
 
 def _metrics_rows(spark: SparkSession, check_metrics_by_run: dict[str, list[dict]]) -> DataFrame:
-    """Summary metrics: one *check_metrics* row per run, with the other metrics columns left empty."""
+    """Summary metrics: one *check_metrics* row per run, at the run time of the run's observations."""
+    return _metrics_at(
+        spark, [(run_id, RUN_TIMES[run_id], entries) for run_id, entries in check_metrics_by_run.items()]
+    )
+
+
+def _metrics_at(spark: SparkSession, rows: list[tuple[str, datetime, list[dict]]]) -> DataFrame:
+    """Summary metrics: one *check_metrics* row per (run_id, run_time), with the other metrics columns left empty."""
     summary = spark.createDataFrame(
-        [(run_id, json.dumps(entries)) for run_id, entries in check_metrics_by_run.items()],
-        "run_id string, metric_value string",
+        [(run_id, run_time, json.dumps(entries)) for run_id, run_time, entries in rows],
+        "run_id string, run_time timestamp, metric_value string",
     )
     return summary.select(
         "run_id",
-        F.lit(None).cast("timestamp").alias("run_time"),
+        "run_time",
         F.lit("check_metrics").alias("metric_name"),
         "metric_value",
     )
@@ -267,3 +283,105 @@ def test_rule_removed_matches_view(spark, make_issue_table, make_episode_view):
     rows = _assert_view_matches_episodes(spark, make_episode_view, history, metrics)
 
     assert _reasons_by_valid_from(rows) == ["RULE_REMOVED"]
+
+
+@pytest.mark.parametrize(
+    "closing_entries, expected_reason",
+    [
+        pytest.param([_entry(AMOUNT_CHECK, FP_AMOUNT)], "RULE_REMOVED", id="closing_run_removes_check"),
+        pytest.param([_entry(NAME_CHECK, FP_NAME_CHANGED)], "RULE_CHANGED", id="closing_run_renames_rule"),
+    ],
+)
+def test_shared_run_id_judges_the_closing_run_by_its_run_time(
+    spark, make_issue_table, make_episode_view, closing_entries, expected_reason
+):
+    """
+    Three runs share one run_id at run times T1, T2 and T3. The closing run at T3 removes or renames the check.
+
+    Resolving the closing run by run_id alone would use the rule sets of all three runs, which still hold the check,
+    and report PASSED.
+    """
+    history = make_issue_table(
+        df=spark.createDataFrame(
+            [
+                _version(1, [FP_NAME], SHARED_RUN_ID, T1, T3),
+                _version(1, [], SHARED_RUN_ID, T3, None),
+            ],
+            ISSUE_HISTORY_SCHEMA,
+        )
+    )
+    metrics = make_issue_table(
+        df=_metrics_at(
+            spark,
+            [
+                (SHARED_RUN_ID, T1, [_entry(NAME_CHECK, FP_NAME)]),
+                (SHARED_RUN_ID, T2, [_entry(NAME_CHECK, FP_NAME)]),
+                (SHARED_RUN_ID, T3, closing_entries),
+            ],
+        )
+    )
+
+    rows = _assert_view_matches_episodes(spark, make_episode_view, history, metrics)
+
+    assert [(row["check_name"], row["resolution_reason"]) for row in rows] == [(NAME_CHECK, expected_reason)]
+
+
+def test_fallback_takes_the_latest_metrics_row_at_or_before_the_run_time(spark, make_issue_table, make_episode_view):
+    """
+    No metrics row has the run time of the closing run, so the greatest earlier row of the run_id is used: the row at
+    09:30, whose rule set no longer has the check. The earliest row (08:00) still has it and would report PASSED.
+    """
+    history = make_issue_table(
+        df=spark.createDataFrame(
+            [
+                _version(1, [FP_NAME], SHARED_RUN_ID, T1, T2),
+                _version(1, [], SHARED_RUN_ID, T2, None),
+            ],
+            ISSUE_HISTORY_SCHEMA,
+        )
+    )
+    metrics = make_issue_table(
+        df=_metrics_at(
+            spark,
+            [
+                (SHARED_RUN_ID, BEFORE_T1, [_entry(NAME_CHECK, FP_NAME)]),
+                (SHARED_RUN_ID, BETWEEN_T1_T2, [_entry(AMOUNT_CHECK, FP_AMOUNT)]),
+            ],
+        )
+    )
+
+    rows = _assert_view_matches_episodes(spark, make_episode_view, history, metrics)
+
+    assert [(row["check_name"], row["resolution_reason"]) for row in rows] == [(NAME_CHECK, "RULE_REMOVED")]
+
+
+def test_fallback_takes_the_earliest_metrics_row_when_none_is_at_or_before_the_run_time(
+    spark, make_issue_table, make_episode_view
+):
+    """
+    Streaming-like: the metrics rows of the run_id come after the run times of its observations, so no row is at or
+    before the opening run time and the earliest row is used. The rule set is the same for every row of a streaming
+    run, so the check keeps its name and the closing run still has it: PASSED.
+    """
+    history = make_issue_table(
+        df=spark.createDataFrame(
+            [
+                _version(1, [FP_NAME], STREAM_RUN_ID, T1, T2),
+                _version(1, [], STREAM_RUN_ID, T2, None),
+            ],
+            ISSUE_HISTORY_SCHEMA,
+        )
+    )
+    metrics = make_issue_table(
+        df=_metrics_at(
+            spark,
+            [
+                (STREAM_RUN_ID, AFTER_T1, [_entry(NAME_CHECK, FP_NAME)]),
+                (STREAM_RUN_ID, AFTER_T2, [_entry(NAME_CHECK, FP_NAME)]),
+            ],
+        )
+    )
+
+    rows = _assert_view_matches_episodes(spark, make_episode_view, history, metrics)
+
+    assert [(row["check_name"], row["resolution_reason"]) for row in rows] == [(NAME_CHECK, "PASSED")]

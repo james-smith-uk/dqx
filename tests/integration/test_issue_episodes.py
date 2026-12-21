@@ -23,6 +23,8 @@ T1 = datetime(2025, 1, 1, 9, 0, 0)
 T2 = datetime(2025, 1, 1, 10, 0, 0)
 T3 = datetime(2025, 1, 1, 11, 0, 0)
 T4 = datetime(2025, 1, 1, 12, 0, 0)
+# The run time of each run's observations and of its summary metrics row, the same for every history version it wrote.
+RUN_TIMES = {"run-1": T1, "run-2": T2, "run-3": T3}
 
 # Opaque rule fingerprints. FP_NAME_CHANGED is the same check name after a rule change (new fingerprint).
 FP_NAME = "fp_name_not_null_v1"
@@ -75,7 +77,7 @@ def _metrics(spark: SparkSession, check_metrics_by_run: dict[str, list[dict]]) -
             None,
             "check_metrics",
             json.dumps(entries),
-            None,
+            RUN_TIMES[run_id],
             "_errors",
             "_warnings",
             None,

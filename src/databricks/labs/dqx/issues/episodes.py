@@ -48,7 +48,13 @@ _NEW_EPISODE = "_dqx_new_episode"
 _EPISODE_NO = "_dqx_episode_no"
 _LATEST_CHECK_NAME = "_dqx_latest_check_name"
 _OPENED_CHECK_NAME = "_dqx_opened_check_name"
+# A run reference is (run_id, run_time) of a version: the run that opened an episode or the run that closed it.
+_REF_RUN_ID = "_dqx_ref_run_id"
+_REF_TIME = "_dqx_ref_time"
+_METRICS_TIME = "_dqx_metrics_time"
+_RESOLVED_TIME = "_dqx_resolved_time"
 _CLOSING_RUN_ID = "_dqx_closing_run_id"
+_CLOSING_TIME = "_dqx_closing_time"
 _CLOSING_FINGERPRINT = "_dqx_closing_fingerprint"
 _CLOSING_CHECK_NAME = "_dqx_closing_check_name"
 _FINGERPRINT_IN_CLOSING_RUN = "_dqx_fp_in_closing_run"
@@ -58,6 +64,15 @@ _NAME_IN_CLOSING_RUN = "_dqx_name_in_closing_run"
 def build_issue_episodes(history_df: DataFrame, metrics_df: DataFrame, config: IssueTrackingConfig) -> DataFrame:
     """
     Builds one row per (key, check) issue episode from the SCD Type 2 issue history.
+
+    The rule set of a run is read from the summary metrics table. A version's run is joined on (*run_id*, *run_time*),
+    where the *run_time* of a version is the run time of its observation. The metrics row of that run is the one with
+    exactly that *run_time*. Without one, the metrics row of the same *run_id* with the greatest *run_time* at or before
+    the version's *run_time* is used, or the earliest one when there is none. That fallback covers streaming runs,
+    which keep one *run_id* and one rule set for every micro-batch while their metrics rows carry their own run time,
+    and metrics tables written before the run time was shared. The rule set of the opening run gives the check name,
+    and the rule set of the closing run (the successor version's run) decides between PASSED, RULE_CHANGED and
+    RULE_REMOVED.
 
     Args:
         history_df: The issue history table (key columns, *failed_fingerprints*, *run_id*, *run_time*,
@@ -134,10 +149,14 @@ def build_issue_episodes(history_df: DataFrame, metrics_df: DataFrame, config: I
         F.max_by(_NEXT_RUN_ID, _VERSION_INDEX).alias(EPISODE_RESOLVED_RUN_ID_COLUMN),
     )
 
-    # Check name: the opening run's name for the fingerprint, else the name from the latest run that reports it.
+    # Rule sets of the opening and closing runs of every version reference, each resolved by (run_id, run_time).
     entries = _check_entries(metrics_df)
-    opened_names = entries.select(
-        F.col(_METRICS_RUN_ID_COLUMN).alias(EPISODE_OPENED_RUN_ID_COLUMN),
+    rule_sets = _rule_sets_for_refs(_episode_run_refs(episodes), entries)
+
+    # Check name: the opening run's name for the fingerprint, else the name from the latest run that reports it.
+    opened_names = rule_sets.select(
+        F.col(_REF_RUN_ID).alias(EPISODE_OPENED_RUN_ID_COLUMN),
+        F.col(_REF_TIME).alias(EPISODE_VALID_FROM_COLUMN),
         F.col(EPISODE_RULE_FINGERPRINT_COLUMN),
         F.col(EPISODE_CHECK_NAME_COLUMN).alias(_OPENED_CHECK_NAME),
     )
@@ -148,21 +167,31 @@ def build_issue_episodes(history_df: DataFrame, metrics_df: DataFrame, config: I
         ).alias(_LATEST_CHECK_NAME)
     )
     named = (
-        episodes.join(opened_names, [EPISODE_OPENED_RUN_ID_COLUMN, EPISODE_RULE_FINGERPRINT_COLUMN], "left")
+        episodes.join(
+            opened_names,
+            [EPISODE_OPENED_RUN_ID_COLUMN, EPISODE_VALID_FROM_COLUMN, EPISODE_RULE_FINGERPRINT_COLUMN],
+            "left",
+        )
         .join(latest_names, [EPISODE_RULE_FINGERPRINT_COLUMN], "left")
         .withColumn(EPISODE_CHECK_NAME_COLUMN, F.coalesce(F.col(_OPENED_CHECK_NAME), F.col(_LATEST_CHECK_NAME)))
         .drop(_OPENED_CHECK_NAME, _LATEST_CHECK_NAME)
     )
 
-    # One closing-run lookup, joined once. A row matches when the closing run has the fingerprint or the check name.
-    closing = entries.select(
-        F.col(_METRICS_RUN_ID_COLUMN).alias(_CLOSING_RUN_ID),
+    # The closing run's rule set, keyed by its reference (resolved_run_id, valid_to). A row matches when the closing
+    # run has the fingerprint or the check name.
+    closing = rule_sets.select(
+        F.col(_REF_RUN_ID).alias(_CLOSING_RUN_ID),
+        F.col(_REF_TIME).alias(_CLOSING_TIME),
         F.col(EPISODE_RULE_FINGERPRINT_COLUMN).alias(_CLOSING_FINGERPRINT),
         F.col(EPISODE_CHECK_NAME_COLUMN).alias(_CLOSING_CHECK_NAME),
     )
-    match_condition = (F.col(EPISODE_RESOLVED_RUN_ID_COLUMN) == F.col(_CLOSING_RUN_ID)) & (
-        (F.col(EPISODE_RULE_FINGERPRINT_COLUMN) == F.col(_CLOSING_FINGERPRINT))
-        | (F.col(EPISODE_CHECK_NAME_COLUMN) == F.col(_CLOSING_CHECK_NAME))
+    match_condition = (
+        (F.col(EPISODE_RESOLVED_RUN_ID_COLUMN) == F.col(_CLOSING_RUN_ID))
+        & (F.col(EPISODE_VALID_TO_COLUMN) == F.col(_CLOSING_TIME))
+        & (
+            (F.col(EPISODE_RULE_FINGERPRINT_COLUMN) == F.col(_CLOSING_FINGERPRINT))
+            | (F.col(EPISODE_CHECK_NAME_COLUMN) == F.col(_CLOSING_CHECK_NAME))
+        )
     )
     judged = (
         named.join(closing, match_condition, "left")
@@ -210,13 +239,13 @@ def build_issue_episodes(history_df: DataFrame, metrics_df: DataFrame, config: I
 
 def _check_entries(metrics_df: DataFrame) -> DataFrame:
     """
-    Returns one row per (run, fingerprint) with the check name, from the *check_metrics* rows of the metrics table.
+    Returns one row per (run, metrics run time, fingerprint) with the check name, from the *check_metrics* rows.
 
     Args:
         metrics_df: The summary metrics table in long format.
 
     Returns:
-        Columns *run_id*, *rule_fingerprint*, *check_name* and *run_time* (the metrics run time), unique per run and
+        Columns *run_id*, *run_time* (the metrics run time), *rule_fingerprint* and *check_name*, unique per run time and
         fingerprint.
     """
     entries = (
@@ -233,15 +262,85 @@ def _check_entries(metrics_df: DataFrame) -> DataFrame:
             F.col(f"{_ENTRY_ALIAS}.rule_fingerprint").alias(EPISODE_RULE_FINGERPRINT_COLUMN),
         )
     )
-    return entries.groupBy(_METRICS_RUN_ID_COLUMN, EPISODE_RULE_FINGERPRINT_COLUMN).agg(
-        F.min(EPISODE_CHECK_NAME_COLUMN).alias(EPISODE_CHECK_NAME_COLUMN),
-        F.max(_METRICS_RUN_TIME_COLUMN).alias(_METRICS_RUN_TIME_COLUMN),
+    return entries.groupBy(_METRICS_RUN_ID_COLUMN, _METRICS_RUN_TIME_COLUMN, EPISODE_RULE_FINGERPRINT_COLUMN).agg(
+        F.min(EPISODE_CHECK_NAME_COLUMN).alias(EPISODE_CHECK_NAME_COLUMN)
+    )
+
+
+def _episode_run_refs(episodes: DataFrame) -> DataFrame:
+    """
+    Returns the distinct run references of the episodes: the opening run of each episode, and its closing run when
+    the episode is resolved. The run time of a reference is *valid_from* for the opening run and *valid_to* for the
+    closing run, which is the run time of the successor version.
+
+    Args:
+        episodes: Episodes with *opened_run_id*, *valid_from*, *resolved_run_id* and *valid_to*.
+
+    Returns:
+        Columns *_dqx_ref_run_id* and *_dqx_ref_time*, unique per reference.
+    """
+    opened = episodes.select(
+        F.col(EPISODE_OPENED_RUN_ID_COLUMN).alias(_REF_RUN_ID),
+        F.col(EPISODE_VALID_FROM_COLUMN).alias(_REF_TIME),
+    )
+    closed = episodes.filter(F.col(EPISODE_RESOLVED_RUN_ID_COLUMN).isNotNull()).select(
+        F.col(EPISODE_RESOLVED_RUN_ID_COLUMN).alias(_REF_RUN_ID),
+        F.col(EPISODE_VALID_TO_COLUMN).alias(_REF_TIME),
+    )
+    return opened.union(closed).distinct()
+
+
+def _rule_sets_for_refs(refs: DataFrame, entries: DataFrame) -> DataFrame:
+    """
+    Resolves the rule set of each run reference from the metrics entries, by (run_id, run_time).
+
+    For a reference, the metrics run time is the greatest run time at or before the reference's run time among the
+    metrics rows of its run_id. When there is none, it is the earliest run time of that run_id. An exact match is
+    therefore always chosen when one exists, and the other cases are the fallback described in *build_issue_episodes*.
+    A reference whose run_id has no metrics row gets no rule set.
+
+    Args:
+        refs: Run references, see *_episode_run_refs*.
+        entries: Check entries, see *_check_entries*.
+
+    Returns:
+        Columns *_dqx_ref_run_id*, *_dqx_ref_time*, *rule_fingerprint* and *check_name*: the rule set of each reference.
+    """
+    metrics_times = entries.select(
+        F.col(_METRICS_RUN_ID_COLUMN).alias(_REF_RUN_ID),
+        F.col(_METRICS_RUN_TIME_COLUMN).alias(_METRICS_TIME),
+    ).distinct()
+    resolved_times = (
+        refs.join(metrics_times, [_REF_RUN_ID])
+        .groupBy(_REF_RUN_ID, _REF_TIME)
+        .agg(
+            F.coalesce(
+                F.max(F.when(F.col(_METRICS_TIME) <= F.col(_REF_TIME), F.col(_METRICS_TIME))),
+                F.min(F.col(_METRICS_TIME)),
+            ).alias(_RESOLVED_TIME)
+        )
+    )
+    entries_by_reference = entries.select(
+        F.col(_METRICS_RUN_ID_COLUMN).alias(_REF_RUN_ID),
+        F.col(_METRICS_RUN_TIME_COLUMN).alias(_RESOLVED_TIME),
+        F.col(EPISODE_RULE_FINGERPRINT_COLUMN),
+        F.col(EPISODE_CHECK_NAME_COLUMN),
+    )
+    return resolved_times.join(entries_by_reference, [_REF_RUN_ID, _RESOLVED_TIME]).select(
+        _REF_RUN_ID,
+        _REF_TIME,
+        EPISODE_RULE_FINGERPRINT_COLUMN,
+        EPISODE_CHECK_NAME_COLUMN,
     )
 
 
 def build_episode_view_ddl(config: IssueTrackingConfig, metrics_location: str, view_location: str) -> str:
     """
     Builds a *CREATE OR REPLACE VIEW* statement equivalent to *build_issue_episodes*.
+
+    The view resolves the rule set of each run by (*run_id*, *run_time*) with the same rule as *build_issue_episodes*:
+    the metrics row with exactly the version's *run_time*, else the greatest earlier *run_time* of that *run_id*, else
+    the earliest one. Check names and the closing run's rule set are both resolved this way.
 
     Args:
         config: Issue tracking configuration.
@@ -294,6 +393,10 @@ def _episode_view_identifiers(config: IssueTrackingConfig, metrics_location: str
         "resolution_rule_removed": f"'{RESOLUTION_RULE_REMOVED}'",
         "run_id": quote_column_name(RUN_ID_COLUMN),
         "run_time": quote_column_name(_METRICS_RUN_TIME_COLUMN),
+        "ref_run_id": quote_column_name(_REF_RUN_ID),
+        "ref_time": quote_column_name(_REF_TIME),
+        "metrics_time": quote_column_name(_METRICS_TIME),
+        "resolved_time": quote_column_name(_RESOLVED_TIME),
         "fingerprint": fingerprint,
         "check_name": quote_column_name(EPISODE_CHECK_NAME_COLUMN),
         "latest_check_name": quote_column_name(_LATEST_CHECK_NAME),
@@ -375,21 +478,44 @@ entries AS (
   WHERE {metric_name} = {check_metrics_literal}
 ),
 check_entries AS (
-  SELECT {run_id}, {fingerprint}, min({check_name}) AS {check_name}, max({run_time}) AS {run_time}
+  SELECT {run_id}, {run_time}, {fingerprint}, min({check_name}) AS {check_name}
   FROM entries
-  GROUP BY {run_id}, {fingerprint}
+  GROUP BY {run_id}, {run_time}, {fingerprint}
 ),
 latest_names AS (
   SELECT {fingerprint}, max_by({check_name}, struct({run_time}, {run_id})) AS {latest_check_name}
   FROM check_entries
   GROUP BY {fingerprint}
 ),
+run_refs AS (
+  SELECT {opened_run_id} AS {ref_run_id}, {valid_from} AS {ref_time} FROM episodes
+  UNION
+  SELECT {resolved_run_id} AS {ref_run_id}, {valid_to} AS {ref_time} FROM episodes
+  WHERE {resolved_run_id} IS NOT NULL
+),
+metrics_times AS (
+  SELECT DISTINCT {run_id} AS {ref_run_id}, {run_time} AS {metrics_time} FROM check_entries
+),
+resolved_times AS (
+  SELECT r.{ref_run_id}, r.{ref_time},
+    coalesce(max(CASE WHEN m.{metrics_time} <= r.{ref_time} THEN m.{metrics_time} END), min(m.{metrics_time}))
+      AS {resolved_time}
+  FROM run_refs r
+  JOIN metrics_times m ON m.{ref_run_id} = r.{ref_run_id}
+  GROUP BY r.{ref_run_id}, r.{ref_time}
+),
+rule_sets AS (
+  SELECT t.{ref_run_id}, t.{ref_time}, c.{fingerprint}, c.{check_name}
+  FROM resolved_times t
+  JOIN check_entries c ON c.{run_id} = t.{ref_run_id} AND c.{run_time} = t.{resolved_time}
+),
 named AS (
   SELECT {key_list_e}, e.{fingerprint}, e.{episode_no}, e.{valid_from}, e.{valid_to},
     e.{opened_run_id}, e.{resolved_run_id},
     coalesce(o.{check_name}, l.{latest_check_name}) AS {check_name}
   FROM episodes e
-  LEFT JOIN check_entries o ON o.{run_id} = e.{opened_run_id} AND o.{fingerprint} = e.{fingerprint}
+  LEFT JOIN rule_sets o
+    ON o.{ref_run_id} = e.{opened_run_id} AND o.{ref_time} = e.{valid_from} AND o.{fingerprint} = e.{fingerprint}
   LEFT JOIN latest_names l ON l.{fingerprint} = e.{fingerprint}
 ),
 judged AS (
@@ -398,8 +524,8 @@ judged AS (
     max(CASE WHEN c.{fingerprint} = n.{fingerprint} THEN 1 ELSE 0 END) AS {fp_in_closing},
     max(CASE WHEN c.{check_name} = n.{check_name} THEN 1 ELSE 0 END) AS {name_in_closing}
   FROM named n
-  LEFT JOIN check_entries c
-    ON c.{run_id} = n.{resolved_run_id}
+  LEFT JOIN rule_sets c
+    ON c.{ref_run_id} = n.{resolved_run_id} AND c.{ref_time} = n.{valid_to}
     AND (c.{fingerprint} = n.{fingerprint} OR c.{check_name} = n.{check_name})
   GROUP BY {key_list_n}, n.{fingerprint}, n.{episode_no}, n.{valid_from}, n.{valid_to}, n.{opened_run_id},
     n.{resolved_run_id}, n.{check_name}

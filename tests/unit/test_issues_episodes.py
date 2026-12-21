@@ -56,21 +56,44 @@ entries AS (
   WHERE `metric_name` = 'check_metrics'
 ),
 check_entries AS (
-  SELECT `run_id`, `rule_fingerprint`, min(`check_name`) AS `check_name`, max(`run_time`) AS `run_time`
+  SELECT `run_id`, `run_time`, `rule_fingerprint`, min(`check_name`) AS `check_name`
   FROM entries
-  GROUP BY `run_id`, `rule_fingerprint`
+  GROUP BY `run_id`, `run_time`, `rule_fingerprint`
 ),
 latest_names AS (
   SELECT `rule_fingerprint`, max_by(`check_name`, struct(`run_time`, `run_id`)) AS `_dqx_latest_check_name`
   FROM check_entries
   GROUP BY `rule_fingerprint`
 ),
+run_refs AS (
+  SELECT `opened_run_id` AS `_dqx_ref_run_id`, `valid_from` AS `_dqx_ref_time` FROM episodes
+  UNION
+  SELECT `resolved_run_id` AS `_dqx_ref_run_id`, `valid_to` AS `_dqx_ref_time` FROM episodes
+  WHERE `resolved_run_id` IS NOT NULL
+),
+metrics_times AS (
+  SELECT DISTINCT `run_id` AS `_dqx_ref_run_id`, `run_time` AS `_dqx_metrics_time` FROM check_entries
+),
+resolved_times AS (
+  SELECT r.`_dqx_ref_run_id`, r.`_dqx_ref_time`,
+    coalesce(max(CASE WHEN m.`_dqx_metrics_time` <= r.`_dqx_ref_time` THEN m.`_dqx_metrics_time` END), min(m.`_dqx_metrics_time`))
+      AS `_dqx_resolved_time`
+  FROM run_refs r
+  JOIN metrics_times m ON m.`_dqx_ref_run_id` = r.`_dqx_ref_run_id`
+  GROUP BY r.`_dqx_ref_run_id`, r.`_dqx_ref_time`
+),
+rule_sets AS (
+  SELECT t.`_dqx_ref_run_id`, t.`_dqx_ref_time`, c.`rule_fingerprint`, c.`check_name`
+  FROM resolved_times t
+  JOIN check_entries c ON c.`run_id` = t.`_dqx_ref_run_id` AND c.`run_time` = t.`_dqx_resolved_time`
+),
 named AS (
   SELECT e.`order_id`, e.`rule_fingerprint`, e.`_dqx_episode_no`, e.`valid_from`, e.`valid_to`,
     e.`opened_run_id`, e.`resolved_run_id`,
     coalesce(o.`check_name`, l.`_dqx_latest_check_name`) AS `check_name`
   FROM episodes e
-  LEFT JOIN check_entries o ON o.`run_id` = e.`opened_run_id` AND o.`rule_fingerprint` = e.`rule_fingerprint`
+  LEFT JOIN rule_sets o
+    ON o.`_dqx_ref_run_id` = e.`opened_run_id` AND o.`_dqx_ref_time` = e.`valid_from` AND o.`rule_fingerprint` = e.`rule_fingerprint`
   LEFT JOIN latest_names l ON l.`rule_fingerprint` = e.`rule_fingerprint`
 ),
 judged AS (
@@ -79,8 +102,8 @@ judged AS (
     max(CASE WHEN c.`rule_fingerprint` = n.`rule_fingerprint` THEN 1 ELSE 0 END) AS `_dqx_fp_in_closing_run`,
     max(CASE WHEN c.`check_name` = n.`check_name` THEN 1 ELSE 0 END) AS `_dqx_name_in_closing_run`
   FROM named n
-  LEFT JOIN check_entries c
-    ON c.`run_id` = n.`resolved_run_id`
+  LEFT JOIN rule_sets c
+    ON c.`_dqx_ref_run_id` = n.`resolved_run_id` AND c.`_dqx_ref_time` = n.`valid_to`
     AND (c.`rule_fingerprint` = n.`rule_fingerprint` OR c.`check_name` = n.`check_name`)
   GROUP BY n.`order_id`, n.`rule_fingerprint`, n.`_dqx_episode_no`, n.`valid_from`, n.`valid_to`, n.`opened_run_id`,
     n.`resolved_run_id`, n.`check_name`
