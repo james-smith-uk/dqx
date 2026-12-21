@@ -287,6 +287,7 @@ Observations are built at check time, so the history is correct whatever the sin
 - **Concurrent saves of the same dataset are not supported.** The observations of one run are computed from the open issues read before the other run's observations are appended.
 - **Without caching, checks are evaluated twice.** With an issue history, the engine caches the checked data, so the output and the observations come from one evaluation. Where caching is not supported, including serverless compute, the checks run twice. A nondeterministic source can then make the observations differ from the written output. Set `use_cached_result=False` to skip caching explicitly.
 - **One history per dataset.** Each dataset needs its own observations and history tables. An engine with an issue history rejects multi-dataset saves such as `apply_checks_and_save_in_tables`.
+- **Run id.** An engine uses the same run id for every save it makes, because the run id belongs to the engine instance. The observations, the summary metrics and the episodes are joined on this id. Create a new engine, with a new observer, for each run, as the demo does.
 - **Run time.** The engine takes the run time of a batch run from the Spark server clock, once per run.
 - **Warnings.** Error-level and warning-level checks are tracked by default. Set `track_warnings=False` to track errors only.
 
