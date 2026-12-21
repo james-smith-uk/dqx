@@ -505,6 +505,8 @@ class RunConfig:
     # UC/Lakebase table for action event history and durable alert suppression across runs.
     # None keeps alert suppression state in-memory only (resets each run).
     action_events_location: str | None = None
+    # Row-level issue resolution tracking (beta) for this dataset. Requires metrics_config. None disables tracking.
+    issue_tracking: IssueTrackingConfig | None = None
 
 
 @dataclass
