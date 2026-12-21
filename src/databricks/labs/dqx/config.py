@@ -203,6 +203,7 @@ class IssueTrackingConfig:
             UnsafeSqlQueryError: If *apply_as_deletes* is not a safe SQL predicate.
         """
         self._validate_keys()
+        self._validate_sequence_by()
         self._validate_tables()
         self._validate_apply_as_deletes()
         self._validate_refresh_interval()
@@ -226,6 +227,9 @@ class IssueTrackingConfig:
         reserved_keys = sorted(key for key in self.keys if key.lower() in _RESERVED_OBSERVATION_COLUMNS_LOWER)
         if reserved_keys:
             raise InvalidConfigError(f"Issue tracking key columns use reserved names: {reserved_keys}.")
+
+    def _validate_sequence_by(self) -> None:
+        """Checks that the sequence column, if set, is not blank, not reserved and not also a key column."""
         if self.sequence_by is None:
             return
         if not self.sequence_by.strip():
@@ -233,7 +237,7 @@ class IssueTrackingConfig:
         sequence_lower = self.sequence_by.lower()
         if sequence_lower in _RESERVED_OBSERVATION_COLUMNS_LOWER:
             raise InvalidConfigError(f"Issue tracking sequence_by column uses a reserved name: {self.sequence_by}.")
-        if sequence_lower in lowered_keys:
+        if sequence_lower in {key.lower() for key in self.keys}:
             raise InvalidConfigError("Issue tracking sequence_by column must not also be a key column.")
 
     def _validate_tables(self) -> None:
