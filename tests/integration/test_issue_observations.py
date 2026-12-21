@@ -508,7 +508,7 @@ def test_read_open_issues_from_observations_only(make_issue_table, missing_table
     """Without a history table the latest observation per key is the open set; resolved keys are excluded."""
     observations_schema = build_observation_schema(key_fields=[KEY_FIELD])
     observations = make_issue_table(
-        spark.createDataFrame(
+        df=spark.createDataFrame(
             [
                 (1, sorted(_fps(NAME_NOT_NULL)), "run-1", T1),
                 (1, [], "run-2", T2),
@@ -535,7 +535,7 @@ def test_read_open_issues_from_observations_only(make_issue_table, missing_table
 def test_read_open_issues_from_history_only(make_issue_table, missing_table_name, spark):
     """Only current versions with a non-empty failed set are open; closed versions and empty sets are excluded."""
     history = make_issue_table(
-        spark.createDataFrame(
+        df=spark.createDataFrame(
             [
                 _history_row(1, _fps(NAME_NOT_NULL), "run-1", T1, end_at=T2),
                 _history_row(1, [], "run-2", T2, end_at=None),
@@ -568,7 +568,7 @@ def test_read_open_issues_overlays_observations_above_history_watermark(make_iss
     excluded. Key 3 has an observation older than the watermark, which was already processed, so history wins.
     """
     history = make_issue_table(
-        spark.createDataFrame(
+        df=spark.createDataFrame(
             [
                 _history_row(1, _fps(NAME_NOT_NULL), "run-1", T1, end_at=None),
                 _history_row(2, _fps(AMOUNT_IN_RANGE), "run-1", T1, end_at=None),
@@ -579,7 +579,7 @@ def test_read_open_issues_overlays_observations_above_history_watermark(make_iss
         )
     )
     observations = make_issue_table(
-        spark.createDataFrame(
+        df=spark.createDataFrame(
             [
                 (1, sorted(_fps(NAME_NOT_NULL, AMOUNT_IN_RANGE)), "run-2", T2, False),
                 (2, [], "run-2", T2, False),
@@ -615,7 +615,7 @@ def test_read_open_issues_watermark_includes_processed_deletes(make_issue_table,
     overlay the history and resolve key 2. Key 4 is observed above the watermark and is taken from the observations.
     """
     history = make_issue_table(
-        spark.createDataFrame(
+        df=spark.createDataFrame(
             [
                 _history_row(1, _fps(NAME_NOT_NULL), "run-1", T1, end_at=T2),
                 _history_row(2, _fps(AMOUNT_IN_RANGE), "run-1", T1, end_at=None),
@@ -624,7 +624,7 @@ def test_read_open_issues_watermark_includes_processed_deletes(make_issue_table,
         )
     )
     observations = make_issue_table(
-        spark.createDataFrame(
+        df=spark.createDataFrame(
             [
                 (2, [], "run-3", datetime(2025, 1, 1, 9, 30, 0)),
                 (4, sorted(_fps(NAME_NOT_NULL)), "run-3", T3),
