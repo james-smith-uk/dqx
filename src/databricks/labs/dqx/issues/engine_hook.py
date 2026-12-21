@@ -1,5 +1,6 @@
 """Batch save hook that appends issue observations and creates the history table on first use (spec section 5.5)."""
 
+import logging
 from datetime import datetime
 
 import pyspark.sql.functions as F
@@ -8,12 +9,14 @@ from pyspark.sql.types import StructField
 
 from databricks.labs.dqx.config import IssueTrackingConfig
 from databricks.labs.dqx.io import save_dataframe_as_table
-from databricks.labs.dqx.issues.history import DQIssueHistory
+from databricks.labs.dqx.issues.history import DQIssueHistory, IssueHistoryBusyError
 from databricks.labs.dqx.issues.observations import build_issue_observations
 from databricks.labs.dqx.rule import DQRule
 from databricks.labs.dqx.sql_utils import quote_column_name
 from databricks.labs.dqx.telemetry import log_telemetry
 from databricks.labs.dqx.utils import table_exists
+
+logger = logging.getLogger(__name__)
 
 
 def save_issue_observations(
@@ -31,7 +34,8 @@ def save_issue_observations(
 
     The order is: make sure the observations table exists, read the open issues, build and append the observations,
     then create the history table when it does not exist yet. The open issues are read before the append, so they
-    never include this run's observations.
+    never include this run's observations. A create that finds the table busy is logged and skipped: the observations
+    are already appended, and the next run creates the table.
 
     Args:
         checked_df: DataFrame returned by the checks, with the result columns, before any valid / quarantine split.
@@ -64,7 +68,10 @@ def save_issue_observations(
     save_dataframe_as_table(observations, config.observations_config)
 
     if not issue_history.history_exists():
-        issue_history.create()
+        try:
+            issue_history.create()
+        except IssueHistoryBusyError:
+            logger.warning("Issue history table is busy; a later run creates it.")
 
 
 def _key_and_sequence_fields(

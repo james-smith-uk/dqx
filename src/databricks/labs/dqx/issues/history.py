@@ -99,6 +99,24 @@ class DQIssueHistory:
         """Returns the generated, validated *CREATE OR REFRESH STREAMING TABLE* statement."""
         return build_history_ddl(self.config)
 
+    def validate_execution_environment(self) -> None:
+        """
+        Checks that the history table can be created and refreshed from this environment, before any write.
+
+        Statements run through *spark.sql* only when no *warehouse_id* is configured, and classic clusters cannot run
+        them. With a *warehouse_id* the check passes, because the statements run on the warehouse.
+
+        Raises:
+            InvalidConfigError: If no *warehouse_id* is configured and the environment is a classic cluster.
+        """
+        if self.config.warehouse_id is not None:
+            return
+        if is_classic_compute(self.environ):
+            raise InvalidConfigError(
+                "Issue tracking requires serverless compute or a SQL warehouse: set issue_tracking warehouse_id, "
+                "or run on serverless compute. Classic clusters cannot create or refresh streaming tables."
+            )
+
     @telemetry_logger("issues", "history_create")
     def create(self) -> None:
         """
@@ -179,11 +197,7 @@ class DQIssueHistory:
             ComputationError: If the table is already being refreshed.
             PySparkException: For any other error raised by *spark.sql*.
         """
-        if is_classic_compute(self.environ):
-            raise InvalidConfigError(
-                "Issue tracking requires serverless compute or a SQL warehouse: set issue_tracking warehouse_id, "
-                "or run on serverless compute. Classic clusters cannot create or refresh streaming tables."
-            )
+        self.validate_execution_environment()
         try:
             self.spark.sql(statement)
         except PySparkException as error:

@@ -24,6 +24,7 @@ from databricks.labs.dqx.config import InputConfig, OutputConfig
 from databricks.labs.dqx.base import DQEngineBase
 from databricks.labs.dqx.engine import DQEngine, DQEngineCore
 from databricks.labs.dqx.engine import InvalidCheckError, InvalidParameterError
+from databricks.labs.dqx.errors import InvalidConfigError
 from databricks.labs.dqx.issues import DQIssueHistory
 from databricks.labs.dqx.metrics_observer import DQMetricsObserver
 from databricks.labs.dqx.schema import dq_result_schema
@@ -562,6 +563,117 @@ def test_save_with_issue_history_rejects_streaming_input(mock_workspace_client, 
             checks=[],
             metrics_config=OutputConfig(location="catalog.schema.metrics"),
         )
+
+
+def _issue_tracking_engine(mock_workspace_client, mock_spark, issue_history: DQIssueHistory | None = None) -> DQEngine:
+    if issue_history is None:
+        issue_history = create_autospec(DQIssueHistory, instance=True)
+    return DQEngine(mock_workspace_client, mock_spark, observer=DQMetricsObserver(), issue_history=issue_history)
+
+
+def test_apply_checks_and_save_in_tables_rejects_issue_history(mock_workspace_client, mock_spark):
+    engine = _issue_tracking_engine(mock_workspace_client, mock_spark)
+
+    with pytest.raises(InvalidParameterError, match="Issue tracking is configured per dataset"):
+        engine.apply_checks_and_save_in_tables(run_configs=[])
+
+
+def test_apply_checks_and_save_in_tables_for_patterns_rejects_issue_history(mock_workspace_client, mock_spark):
+    engine = _issue_tracking_engine(mock_workspace_client, mock_spark)
+
+    with pytest.raises(InvalidParameterError, match="Issue tracking is configured per dataset"):
+        engine.apply_checks_and_save_in_tables_for_patterns(
+            patterns=["catalog.schema.*"], checks_location="/tmp/checks"
+        )
+
+
+@pytest.mark.parametrize(
+    "save_method_name",
+    ["apply_checks_and_save_in_table", "apply_checks_by_metadata_and_save_in_table"],
+)
+def test_save_with_issue_history_rejects_unsupported_environment(mock_workspace_client, mock_spark, save_method_name):
+    issue_history = create_autospec(DQIssueHistory, instance=True)
+    issue_history.validate_execution_environment.side_effect = InvalidConfigError("classic compute")
+    engine = _issue_tracking_engine(mock_workspace_client, mock_spark, issue_history)
+
+    with pytest.raises(InvalidConfigError, match="classic compute"):
+        getattr(engine, save_method_name)(
+            input_config=InputConfig(location="catalog.schema.input"),
+            output_config=OutputConfig(location="catalog.schema.output"),
+            checks=[],
+            metrics_config=OutputConfig(location="catalog.schema.metrics"),
+        )
+
+    issue_history.validate_execution_environment.assert_called_once_with()
+
+
+def _tracked_save_engine(mock_workspace_client, mock_spark, monkeypatch) -> tuple[DQEngine, Mock, Mock]:
+    """Build an engine with an issue history whose checks return a mock checked DataFrame.
+
+    Returns the engine, the checked DataFrame and the mock that stands in for *save_issue_observations*.
+    """
+    mock_spark.conf.get.return_value = None
+    # 2025-01-01T08:00:00Z in microseconds since the epoch, as returned by the Spark server.
+    mock_spark.range.return_value.select.return_value.first.return_value = [1735718400_000_000]
+    checked_df = create_autospec(engine_module.DataFrame)
+    checked_df.isStreaming = False
+    engine = _issue_tracking_engine(mock_workspace_client, mock_spark)
+    monkeypatch.setattr(
+        engine._engine, "apply_checks_and_report_skipped", Mock(return_value=((checked_df, Mock()), frozenset()))
+    )
+    input_df = create_autospec(engine_module.DataFrame)
+    monkeypatch.setattr(engine_module, "read_input_data", Mock(return_value=input_df))
+    monkeypatch.setattr(engine_module, "log_dataframe_telemetry", Mock())
+    monkeypatch.setattr(engine_module, "save_dataframe_as_table", Mock())
+    monkeypatch.setattr(engine, "save_summary_metrics", Mock())
+    save_issue_observations = Mock()
+    monkeypatch.setattr(engine_module, "save_issue_observations", save_issue_observations)
+    return engine, checked_df, save_issue_observations
+
+
+def test_tracked_save_takes_run_time_from_the_spark_server_clock(mock_workspace_client, mock_spark, monkeypatch):
+    engine, _, save_issue_observations = _tracked_save_engine(mock_workspace_client, mock_spark, monkeypatch)
+
+    engine.apply_checks_and_save_in_table(
+        input_config=InputConfig(location="catalog.schema.input"),
+        output_config=OutputConfig(location="catalog.schema.output"),
+        checks=[],
+        metrics_config=OutputConfig(location="catalog.schema.metrics"),
+    )
+
+    assert save_issue_observations.call_args.kwargs["run_time"] == datetime(2025, 1, 1, 8, tzinfo=timezone.utc)
+
+
+def test_tracked_non_quarantine_save_caches_checked_data_until_observations_are_saved(
+    mock_workspace_client, mock_spark, monkeypatch
+):
+    engine, checked_df, save_issue_observations = _tracked_save_engine(mock_workspace_client, mock_spark, monkeypatch)
+
+    engine.apply_checks_and_save_in_table(
+        input_config=InputConfig(location="catalog.schema.input"),
+        output_config=OutputConfig(location="catalog.schema.output"),
+        checks=[],
+        metrics_config=OutputConfig(location="catalog.schema.metrics"),
+    )
+
+    checked_df.persist.assert_called_once_with()
+    save_issue_observations.assert_called_once()
+    checked_df.unpersist.assert_called_once_with()
+
+
+def test_tracked_quarantine_only_save_caches_checked_data(mock_workspace_client, mock_spark, monkeypatch):
+    engine, checked_df, save_issue_observations = _tracked_save_engine(mock_workspace_client, mock_spark, monkeypatch)
+
+    engine.apply_checks_and_save_in_table(
+        input_config=InputConfig(location="catalog.schema.input"),
+        quarantine_config=OutputConfig(location="catalog.schema.quarantine"),
+        checks=[],
+        metrics_config=OutputConfig(location="catalog.schema.metrics"),
+    )
+
+    checked_df.persist.assert_called_once_with()
+    save_issue_observations.assert_called_once()
+    checked_df.unpersist.assert_called_once_with()
 
 
 def test_apply_checks_and_save_in_table_raises_when_no_destination_configs(mock_workspace_client, mock_spark):

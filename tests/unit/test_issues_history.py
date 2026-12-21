@@ -142,6 +142,26 @@ def test_refresh_on_classic_compute_without_warehouse_raises(ws, spark, make_iss
     spark.sql.assert_not_called()
 
 
+def test_validate_execution_environment_rejects_classic_compute_without_warehouse(
+    ws, spark, make_issue_tracking_config
+):
+    with pytest.raises(InvalidConfigError, match="warehouse_id"):
+        DQIssueHistory(ws, spark, make_issue_tracking_config(), environ=CLASSIC_ENV).validate_execution_environment()
+
+    spark.sql.assert_not_called()
+    ws.statement_execution.execute_statement.assert_not_called()
+
+
+def test_validate_execution_environment_accepts_serverless_without_warehouse(ws, spark, make_issue_tracking_config):
+    DQIssueHistory(ws, spark, make_issue_tracking_config(), environ=SERVERLESS_ENV).validate_execution_environment()
+
+
+def test_validate_execution_environment_accepts_classic_compute_with_warehouse(ws, spark, make_issue_tracking_config):
+    DQIssueHistory(
+        ws, spark, make_issue_tracking_config(warehouse_id=WAREHOUSE_ID), environ=CLASSIC_ENV
+    ).validate_execution_environment()
+
+
 def test_classic_compute_with_warehouse_uses_statement_api(ws, spark, make_issue_tracking_config):
     DQIssueHistory(ws, spark, make_issue_tracking_config(warehouse_id=WAREHOUSE_ID), environ=CLASSIC_ENV).refresh()
 

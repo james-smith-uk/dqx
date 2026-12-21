@@ -8,9 +8,9 @@ import re
 import sys
 from concurrent import futures
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import cached_property
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 from uuid import uuid4
 
 import pyspark.sql.functions as F
@@ -72,6 +72,7 @@ from databricks.labs.dqx.io import read_input_data, save_dataframe_as_table, get
 from databricks.labs.dqx.telemetry import telemetry_logger, log_telemetry, log_dataframe_telemetry, is_dlt_pipeline
 from databricks.sdk import WorkspaceClient
 from databricks.labs.dqx.errors import (
+    ComputationError,
     InvalidCheckError,
     InvalidConfigError,
     InvalidParameterError,
@@ -185,16 +186,32 @@ class DQEngineCore(DQEngineCoreBase):
         Raises:
             InvalidCheckError: If any of the checks are invalid.
         """
+        result, _ = self.apply_checks_and_report_skipped(df, checks, ref_dfs)
+        return result
+
+    def apply_checks_and_report_skipped(
+        self, df: DataFrame, checks: list[DQRule], ref_dfs: dict[str, DataFrame] | None = None
+    ) -> tuple[DataFrame | tuple[DataFrame, Observation], frozenset[str]]:
+        """Apply data quality checks like *apply_checks*, and also report the checks whose evaluation was skipped.
+
+        Args:
+            df: Input DataFrame to check.
+            checks: List of checks to apply. Each check must be a *DQRule* instance.
+            ref_dfs: Optional reference DataFrames to use in the checks.
+
+        Returns:
+            The result of *apply_checks*, and the rule fingerprints of the checks skipped in this run, as reported in
+            the summary metrics.
+
+        Raises:
+            InvalidCheckError: If any of the checks are invalid.
+        """
         self._validate_result_column_collisions(df)
         if ref_dfs is not None and self.resolve_ref_tables_from_ref_dfs:
             ref_dfs = RefTableDataFrames(ref_dfs)
 
         if not checks:
-            observed_result = self._observe_metrics(self._append_empty_checks(df))
-            if isinstance(observed_result, tuple):
-                observed_df, observation = observed_result
-                return observed_df, observation
-            return observed_result
+            return self._observe_metrics(self._append_empty_checks(df)), frozenset()
 
         if not DQEngineCore._all_are_dq_rules(checks):
             raise InvalidCheckError(
@@ -278,13 +295,9 @@ class DQEngineCore(DQEngineCoreBase):
 
         # Duplicate check names are intentionally preserved — if two rules share a name,
         # check_metrics will report each occurrence separately so the user can spot the overlap.
-        observed_result = self._observe_metrics(result_df, checks, skipped_error_checks | skipped_warning_checks)
-
-        if isinstance(observed_result, tuple):
-            observed_df, observation = observed_result
-            return observed_df, observation
-
-        return observed_result
+        skipped_fingerprints = frozenset(skipped_error_checks | skipped_warning_checks)
+        observed_result = self._observe_metrics(result_df, checks, set(skipped_fingerprints))
+        return observed_result, skipped_fingerprints
 
     def _validate_result_column_collisions(self, df: DataFrame) -> None:
         df_columns = set(df.columns)
@@ -992,6 +1005,28 @@ def persist_if_supported(df: DataFrame, spark: SparkSession) -> bool:
     return True
 
 
+class _SaveChecks(NamedTuple):
+    """Result of applying checks for a batch save, with what issue tracking needs from the run."""
+
+    checked_df: DataFrame
+    batch_observation: Observation | None
+    rules: list[DQRule]
+    skipped: frozenset[str]
+
+    @classmethod
+    def of(
+        cls,
+        result: DataFrame | tuple[DataFrame, Observation],
+        rules: list[DQRule],
+        skipped: frozenset[str],
+    ) -> "_SaveChecks":
+        """Splits the result of the checks into the checked DataFrame and its batch observation, when there is one."""
+        if isinstance(result, tuple):
+            checked_df, batch_observation = result
+            return cls(checked_df, batch_observation, rules, skipped)
+        return cls(result, None, rules, skipped)
+
+
 def _populate_batch_observation(
     metrics_config: OutputConfig | None,
     batch_observation: Observation | None,
@@ -1031,10 +1066,13 @@ class DQEngine(DQEngineBase):
             action-events table. When provided, the action state store is seeded from it on first use and every
             fired action is appended to it, so frequency (*HOURLY* / *DAILY*) and *STATUS_CHANGE* suppression
             survive engine restarts. When *None*, alert state is in-memory only for the engine's lifetime.
-        issue_history: Optional *DQIssueHistory* (beta) for row-level issue resolution tracking. When provided, every
-            batch save (*apply_checks_and_save_in_table* / *apply_checks_by_metadata_and_save_in_table*) appends the
-            change-only issue observations and creates the history table on first use. Requires an *observer* and
-            *metrics_config* on each save, and batch input. When *None*, no observations are written.
+        issue_history: Optional *DQIssueHistory* (beta) for row-level issue resolution tracking, for one dataset. When
+            provided, every batch save (*apply_checks_and_save_in_table* / *apply_checks_by_metadata_and_save_in_table*)
+            appends the change-only issue observations and creates the history table on first use. Requires an
+            *observer* and *metrics_config* on each save, and batch input. Multi-dataset saves are not supported with
+            an issue history. Concurrent saves of the same dataset are not supported: the observations of one run are
+            computed from the open issues read before the other run's observations are appended. When *None*, no
+            observations are written.
     """
 
     def __init__(
@@ -1414,43 +1452,107 @@ class DQEngine(DQEngineBase):
             raise InvalidParameterError("Issue tracking requires 'metrics_config' to be provided")
         if input_config.is_streaming:
             raise InvalidParameterError("Issue tracking currently supports batch input; streaming is not supported yet")
+        self._issue_history.validate_execution_environment()
 
-    def _observation_saver(self, checked_df: DataFrame, checks: list[DQRule]) -> Callable[[], None] | None:
+    def _validate_no_issue_tracking_for_run_configs(self) -> None:
+        """Rejects multi-dataset saves on an engine with an issue history, which is configured per dataset.
+
+        Raises:
+            InvalidParameterError: If the engine has an issue history.
+        """
+        if self._issue_history is not None:
+            raise InvalidParameterError(
+                "Issue tracking is configured per dataset; use apply_checks_and_save_in_table for tracked datasets"
+            )
+
+    def _check_rules_for_save(
+        self, df: DataFrame, checks: list[DQRule], ref_dfs: dict[str, DataFrame] | None, *, split: bool
+    ) -> _SaveChecks:
+        """
+        Applies checks for a batch save, and reports the skipped checks when the engine tracks issues.
+
+        Without an issue history the checks are applied through the same calls as before, so the telemetry and any
+        patched entry points are unchanged.
+
+        Args:
+            df: Input DataFrame.
+            checks: The checks to apply.
+            ref_dfs: Optional reference DataFrames used by the checks.
+            split: Whether the save splits the output into valid and invalid records, which selects the telemetry
+                event of the split method.
+
+        Returns:
+            The checked DataFrame, its batch observation when the engine has an observer, the rules and the skipped
+            fingerprints.
+        """
+        if self._issue_history is None:
+            if split:
+                return _SaveChecks.of(self._apply_checks_for_split(df, checks, ref_dfs), [], frozenset())
+            return _SaveChecks.of(self.apply_checks(df, checks, ref_dfs), [], frozenset())
+        log_dataframe_telemetry(self.ws, self.spark, df)
+        result, skipped = self._engine.apply_checks_and_report_skipped(df, checks, ref_dfs)
+        return _SaveChecks.of(result, checks, skipped)
+
+    def _check_metadata_for_save(
+        self,
+        df: DataFrame,
+        checks: list[dict],
+        custom_check_functions: dict[str, Callable] | None,
+        ref_dfs: dict[str, DataFrame] | None,
+        *,
+        split: bool,
+    ) -> _SaveChecks:
+        """Applies metadata checks for a batch save; see *_check_rules_for_save*."""
+        if self._issue_history is None:
+            if split:
+                result = self._apply_checks_by_metadata_for_split(
+                    df=df, checks=checks, custom_check_functions=custom_check_functions, ref_dfs=ref_dfs
+                )
+            else:
+                result = self.apply_checks_by_metadata(
+                    df=df, checks=checks, custom_check_functions=custom_check_functions, ref_dfs=ref_dfs
+                )
+            return _SaveChecks.of(result, [], frozenset())
+        rules = deserialize_checks(checks, custom_check_functions)
+        return self._check_rules_for_save(df, rules, ref_dfs, split=split)
+
+    def _observation_saver(self, applied: _SaveChecks) -> Callable[[], None] | None:
         """
         Returns the action that saves the issue observations of a batch run, or None when issue tracking is off.
 
-        The run time is captured once here, so every observation of the run shares it.
+        The run time is taken from the Spark server clock once per run, unless *run_time_overwrite* is set. It is the
+        *SEQUENCE BY* key across runs, so it must not depend on the clock of the client, which can be skewed under
+        Databricks Connect. It can differ by seconds from the *run_time* of the summary metrics row of the same run.
 
         Args:
-            checked_df: DataFrame returned by the checks, with the result columns.
-            checks: The checks applied to produce *checked_df*.
+            applied: The checked DataFrame and the rules and skipped fingerprints of the run.
 
         Returns:
             A callable that appends the observations, or None when the engine has no issue history.
         """
         if self._issue_history is None:
             return None
-        run_time = self._engine.run_time_overwrite or datetime.now(timezone.utc)
-        return lambda: self._save_issue_observations(checked_df, checks, run_time)
+        run_time = self._engine.run_time_overwrite or self._server_run_time()
+        return lambda: self._save_issue_observations(applied.checked_df, applied.rules, applied.skipped, run_time)
 
-    def _rules_for_issue_tracking(
-        self, checks: list[dict], custom_check_functions: dict[str, Callable] | None
-    ) -> list[DQRule]:
-        """Deserializes metadata checks for issue tracking; empty when the engine has no issue history."""
-        if self._issue_history is None:
-            return []
-        return deserialize_checks(checks, custom_check_functions)
+    def _server_run_time(self) -> datetime:
+        """Returns the current time of the Spark server, as a timezone-aware UTC datetime."""
+        server_time = self.spark.range(1).select(F.unix_micros(F.current_timestamp())).first()
+        if server_time is None:
+            raise ComputationError("Could not read the current time of the Spark server.")
+        return datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=server_time[0])
 
-    def _save_issue_observations(self, checked_df: DataFrame, checks: list[DQRule], run_time: datetime) -> None:
+    def _save_issue_observations(
+        self, checked_df: DataFrame, checks: list[DQRule], skipped_fingerprints: frozenset[str], run_time: datetime
+    ) -> None:
         """Appends the issue observations of a batch run to the issue history's observations table."""
         if self._issue_history is None:
             return
-        skipped_fingerprints = get_skipped_rule_fingerprints(self._engine, checks, checked_df)
         save_issue_observations(
             checked_df,
             self._issue_history,
             checks,
-            frozenset(skipped_fingerprints),
+            skipped_fingerprints,
             run_id=self._engine.run_id,
             run_time=run_time,
             errors_column=self._engine.result_column_names[ColumnArguments.ERRORS],
@@ -1473,6 +1575,38 @@ class DQEngine(DQEngineBase):
                 "'quarantine_config' to run a streaming query that can emit summary metrics."
             )
 
+    def _save_output_and_observations(
+        self,
+        checked_df: DataFrame,
+        output_config: OutputConfig | None,
+        use_cached_result: bool,
+        after_writes: Callable[[], None] | None,
+    ) -> StreamingQuery | None:
+        """
+        Writes *checked_df* to *output_config* (when provided), then runs *after_writes*.
+
+        With *after_writes* (issue tracking), *checked_df* is cached while both run, as in the valid and invalid split,
+        so the checks are evaluated once. Where caching is not supported, the checks are evaluated again.
+
+        Args:
+            checked_df: DataFrame with the result columns of the applied checks.
+            output_config: Optional configuration for writing the checked records.
+            use_cached_result: Whether to cache *checked_df* (see *persist_if_supported*).
+            after_writes: Optional action run after the write, while *checked_df* is still cached.
+
+        Returns:
+            The output streaming query; None for batch writes or when nothing is written.
+        """
+        persisted = use_cached_result and after_writes is not None and persist_if_supported(checked_df, self.spark)
+        try:
+            output_query = save_dataframe_as_table(checked_df, output_config) if output_config is not None else None
+            if after_writes is not None:
+                after_writes()
+        finally:
+            if persisted:
+                checked_df.unpersist()
+        return output_query
+
     def _save_valid_and_invalid(
         self,
         checked_df: DataFrame,
@@ -1494,7 +1628,9 @@ class DQEngine(DQEngineBase):
         Returns:
             The output and quarantine streaming queries; None for batch writes or when not written.
         """
-        persisted = use_cached_result and output_config is not None and persist_if_supported(checked_df, self.spark)
+        # Issue tracking reads checked_df again after the writes, so it is cached on quarantine-only runs too.
+        keeps_cache = output_config is not None or after_writes is not None
+        persisted = use_cached_result and keeps_cache and persist_if_supported(checked_df, self.spark)
         try:
             output_query = None
             if output_config is not None:
@@ -1551,6 +1687,9 @@ class DQEngine(DQEngineBase):
                 Applies only when both *output_config* and *quarantine_config* are provided. Set to False to skip
                 caching, e.g. to avoid the memory and disk use on large inputs. Caching is skipped for streaming
                 input, in Spark Declarative Pipelines, and where it is not supported (e.g. serverless).
+                With an *issue_history*, the checked data is also cached for the issue observations, also for
+                quarantine-only saves. Where caching is not supported, issue tracking evaluates the checks a second
+                time, and a nondeterministic source can make the observations differ from the written output.
                 Defaults to True.
 
         Raises:
@@ -1588,33 +1727,25 @@ class DQEngine(DQEngineBase):
         metrics_only_df: DataFrame | None = None
 
         if quarantine_config:
-            check_result = self._apply_checks_for_split(df, checks, ref_dfs)
-            if self._engine.observer:
-                checked_df, batch_observation = check_result
-            else:
-                checked_df = check_result
+            applied = self._check_rules_for_save(df, checks, ref_dfs, split=True)
+            batch_observation = applied.batch_observation
             output_streaming_query, quarantine_streaming_query = self._save_valid_and_invalid(
-                checked_df,
+                applied.checked_df,
                 output_config,
                 quarantine_config,
                 use_cached_result,
-                after_writes=self._observation_saver(checked_df, checks),
+                after_writes=self._observation_saver(applied),
             )
             target_streaming_query = quarantine_streaming_query
         else:
-            check_result = self.apply_checks(df, checks, ref_dfs)
-            if self._engine.observer:
-                checked_df, batch_observation = check_result
-            else:
-                checked_df = check_result
-            if output_config is not None:
-                output_streaming_query = save_dataframe_as_table(checked_df, output_config)
-            else:
-                metrics_only_df = checked_df
+            applied = self._check_rules_for_save(df, checks, ref_dfs, split=False)
+            batch_observation = applied.batch_observation
+            if output_config is None:
+                metrics_only_df = applied.checked_df
+            output_streaming_query = self._save_output_and_observations(
+                applied.checked_df, output_config, use_cached_result, self._observation_saver(applied)
+            )
             target_streaming_query = output_streaming_query
-            save_observations = self._observation_saver(checked_df, checks)
-            if save_observations is not None:
-                save_observations()
 
         rule_set_fingerprint = compute_rule_set_fingerprint(checks) if checks else None
 
@@ -1701,6 +1832,9 @@ class DQEngine(DQEngineBase):
                 Applies only when both *output_config* and *quarantine_config* are provided. Set to False to skip
                 caching, e.g. to avoid the memory and disk use on large inputs. Caching is skipped for streaming
                 input, in Spark Declarative Pipelines, and where it is not supported (e.g. serverless).
+                With an *issue_history*, the checked data is also cached for the issue observations, also for
+                quarantine-only saves. Where caching is not supported, issue tracking evaluates the checks a second
+                time, and a nondeterministic source can make the observations differ from the written output.
                 Defaults to True.
 
         Raises:
@@ -1737,41 +1871,25 @@ class DQEngine(DQEngineBase):
         metrics_only_df: DataFrame | None = None
 
         if quarantine_config:
-            check_result = self._apply_checks_by_metadata_for_split(
-                df=df, checks=checks, custom_check_functions=custom_check_functions, ref_dfs=ref_dfs
-            )
-            if self._engine.observer:
-                checked_df, batch_observation = check_result
-            else:
-                checked_df = check_result
+            applied = self._check_metadata_for_save(df, checks, custom_check_functions, ref_dfs, split=True)
+            batch_observation = applied.batch_observation
             output_streaming_query, quarantine_streaming_query = self._save_valid_and_invalid(
-                checked_df,
+                applied.checked_df,
                 output_config,
                 quarantine_config,
                 use_cached_result,
-                after_writes=self._observation_saver(
-                    checked_df, self._rules_for_issue_tracking(checks, custom_check_functions)
-                ),
+                after_writes=self._observation_saver(applied),
             )
             target_streaming_query = quarantine_streaming_query
         else:
-            check_result = self.apply_checks_by_metadata(
-                df=df, checks=checks, custom_check_functions=custom_check_functions, ref_dfs=ref_dfs
+            applied = self._check_metadata_for_save(df, checks, custom_check_functions, ref_dfs, split=False)
+            batch_observation = applied.batch_observation
+            if output_config is None:
+                metrics_only_df = applied.checked_df
+            output_streaming_query = self._save_output_and_observations(
+                applied.checked_df, output_config, use_cached_result, self._observation_saver(applied)
             )
-            if self._engine.observer:
-                checked_df, batch_observation = check_result
-            else:
-                checked_df = check_result
-            if output_config is not None:
-                output_streaming_query = save_dataframe_as_table(checked_df, output_config)
-            else:
-                metrics_only_df = checked_df
             target_streaming_query = output_streaming_query
-            save_observations = self._observation_saver(
-                checked_df, self._rules_for_issue_tracking(checks, custom_check_functions)
-            )
-            if save_observations is not None:
-                save_observations()
 
         rule_set_fingerprint = (
             compute_rule_set_fingerprint_by_metadata(checks, custom_check_functions) if checks else None
@@ -1831,7 +1949,11 @@ class DQEngine(DQEngineBase):
 
         Returns:
             None
+
+        Raises:
+            InvalidParameterError: If the engine has an issue history, which is configured per dataset.
         """
+        self._validate_no_issue_tracking_for_run_configs()
         logger.info(f"Applying checks to {len(run_configs)} tables with parallelism {max_parallelism}")
         with futures.ThreadPoolExecutor(max_workers=max_parallelism) as executor:
             apply_checks_runs = [
@@ -1886,7 +2008,11 @@ class DQEngine(DQEngineBase):
 
         Returns:
             None
+
+        Raises:
+            InvalidParameterError: If the engine has an issue history, which is configured per dataset.
         """
+        self._validate_no_issue_tracking_for_run_configs()
         metrics_only = (
             run_config_template.metrics_config is not None
             and run_config_template.output_config is None
