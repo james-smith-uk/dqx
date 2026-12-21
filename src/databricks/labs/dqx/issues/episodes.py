@@ -250,7 +250,12 @@ def build_episode_view_ddl(config: IssueTrackingConfig, metrics_location: str, v
 
     Returns:
         The statement, with every identifier validated and quoted.
+
+    Raises:
+        InvalidConfigError: If *config* is no longer valid, e.g. after it was changed following construction.
+        InvalidParameterError: If *metrics_location* or *view_location* is not a valid table or view name.
     """
+    config.validate()
     return _EPISODE_VIEW_TEMPLATE.format_map(_episode_view_identifiers(config, metrics_location, view_location))
 
 
