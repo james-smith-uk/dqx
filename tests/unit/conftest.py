@@ -267,3 +267,21 @@ def make_issue_tracking_config() -> Callable[..., IssueTrackingConfig]:
         )
 
     return create
+
+
+@pytest.fixture
+def observation_columns() -> Callable[[Mock], list[str]]:
+    """Return the columns of the issue observations built from a checked DataFrame mock, as strings.
+
+    The observations end with a projection that has a *run_id* column. Compare its columns with the string of the
+    expected column, e.g. *str(F.lit(run_time).alias("run_time"))*, because a timestamp literal renders in the local
+    time zone.
+    """
+
+    def collect(checked_df: Mock) -> list[str]:
+        for call in reversed(checked_df.mock_calls):
+            if call[0].endswith(".select") and any(" AS run_id'" in str(column) for column in call.args):
+                return [str(column) for column in call.args]
+        return []
+
+    return collect
