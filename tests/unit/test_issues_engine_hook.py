@@ -5,6 +5,7 @@ from unittest.mock import Mock, create_autospec
 
 import pytest
 import pyspark.sql.functions as F
+from pyspark.errors import PySparkException
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql.catalog import Catalog
 from pyspark.sql.types import IntegerType, LongType, StringType, StructField, StructType
@@ -14,7 +15,7 @@ from databricks.sdk import WorkspaceClient
 from databricks.labs.dqx.config import IssueTrackingConfig, OutputConfig
 from databricks.labs.dqx.issues import DQIssueHistory, IssueHistoryBusyError
 from databricks.labs.dqx.issues import engine_hook
-from databricks.labs.dqx.issues.engine_hook import save_issue_observations
+from databricks.labs.dqx.issues.engine_hook import save_issue_observations, save_issue_observations_micro_batch
 
 RUN_TIME = datetime(2025, 1, 1, 8, 0, 0, tzinfo=timezone.utc)
 CHECKED_SCHEMA = StructType(
@@ -170,3 +171,122 @@ def test_server_run_time_reads_the_spark_server_clock():
     spark.range.return_value.select.return_value.first.return_value = [1735718400_000_000]  # 2025-01-01T08:00:00Z
 
     assert engine_hook.server_run_time(spark) == RUN_TIME
+
+
+def _micro_batch_spark(
+    make_dataframe_mock: Callable[..., Mock],
+    *,
+    observations_exist: bool,
+    history_exists: bool,
+    config: IssueTrackingConfig,
+) -> Mock:
+    """A Spark session for one micro-batch: the table lookups, the server clock and the history statements."""
+    spark = create_autospec(SparkSession, instance=True)
+    spark.catalog = create_autospec(Catalog, instance=True)
+    spark.catalog.tableExists.side_effect = lambda table: {
+        config.observations_config.location: observations_exist,
+        config.history_location: history_exists,
+    }.get(table, False)
+    spark.range.return_value.select.return_value.first.return_value = [1735718400_000_000]  # 2025-01-01T08:00:00Z
+    spark.createDataFrame.return_value = make_dataframe_mock()
+    return spark
+
+
+@pytest.fixture
+def make_micro_batch(make_dataframe_mock) -> Callable[..., tuple[Mock, Mock]]:
+    """Builds a checked micro-batch and its Spark session.
+
+    The session is reached through the micro-batch, so the writes of both are recorded on the micro-batch in order.
+    """
+
+    def create(*, config: IssueTrackingConfig, observations_exist: bool, history_exists: bool) -> tuple[Mock, Mock]:
+        spark = _micro_batch_spark(
+            make_dataframe_mock, observations_exist=observations_exist, history_exists=history_exists, config=config
+        )
+        batch_df = make_dataframe_mock()
+        batch_df.sparkSession = spark
+        batch_df.select.return_value.schema = CHECKED_SCHEMA
+        return batch_df, spark
+
+    return create
+
+
+def _save_micro_batch(batch_df: DataFrame, config: IssueTrackingConfig) -> None:
+    save_issue_observations_micro_batch(
+        batch_df,
+        0,
+        config=config,
+        checks=[],
+        skipped_fingerprints=frozenset({"skipped-fp"}),
+        run_id="run-7",
+        errors_column="_errors",
+        warnings_column="_warnings",
+    )
+
+
+def test_micro_batch_appends_observations_with_the_server_time_and_the_run_id(
+    make_micro_batch, observation_columns, written_locations
+):
+    config = _config()
+    batch_df, _ = make_micro_batch(config=config, observations_exist=True, history_exists=True)
+
+    _save_micro_batch(batch_df, config)
+
+    columns = observation_columns(batch_df)
+    assert str(F.lit("run-7").alias("run_id")) in columns
+    assert str(F.lit(RUN_TIME).alias("run_time")) in columns
+    assert written_locations(batch_df) == [OBSERVATIONS_LOCATION]
+
+
+def test_micro_batch_creates_the_observations_table_on_first_use(make_micro_batch, written_locations):
+    config = _config(sequence_by="updated_at")
+    batch_df, spark = make_micro_batch(config=config, observations_exist=False, history_exists=True)
+
+    _save_micro_batch(batch_df, config)
+
+    batch_df.select.assert_called_once()
+    schema = spark.createDataFrame.call_args.args[1]
+    assert schema["order_id"] == CHECKED_SCHEMA["order_id"]
+    # The empty observations table is written first, then the observations of the micro-batch.
+    assert written_locations(spark) == [OBSERVATIONS_LOCATION]
+    assert written_locations(batch_df) == [OBSERVATIONS_LOCATION, OBSERVATIONS_LOCATION]
+
+
+def test_micro_batch_creates_the_history_through_spark_sql_when_missing(make_micro_batch):
+    config = _config()
+    batch_df, spark = make_micro_batch(config=config, observations_exist=True, history_exists=False)
+
+    _save_micro_batch(batch_df, config)
+
+    spark.sql.assert_called_once()
+    assert "CREATE OR REFRESH STREAMING TABLE" in spark.sql.call_args.args[0]
+
+
+def test_micro_batch_does_not_create_an_existing_history(make_micro_batch):
+    config = _config()
+    batch_df, spark = make_micro_batch(config=config, observations_exist=True, history_exists=True)
+
+    _save_micro_batch(batch_df, config)
+
+    spark.sql.assert_not_called()
+
+
+def test_micro_batch_logs_a_busy_history_and_completes(make_micro_batch, written_locations, caplog):
+    config = _config()
+    batch_df, spark = make_micro_batch(config=config, observations_exist=True, history_exists=False)
+    spark.sql.side_effect = PySparkException(message="A refresh is already running in the background")
+
+    with caplog.at_level(logging.WARNING, logger=engine_hook.__name__):
+        _save_micro_batch(batch_df, config)
+
+    assert written_locations(batch_df) == [OBSERVATIONS_LOCATION]
+    assert "busy" in caplog.text
+
+
+def test_micro_batch_raises_other_history_errors(make_micro_batch):
+    config = _config()
+    batch_df, spark = make_micro_batch(config=config, observations_exist=True, history_exists=False)
+    spark.sql.side_effect = PySparkException(message="Table is not a streaming table")
+
+    with pytest.raises(PySparkException, match="not a streaming table"):
+        _save_micro_batch(batch_df, config)
