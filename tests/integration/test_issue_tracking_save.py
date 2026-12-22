@@ -156,6 +156,32 @@ def _issue_rows(spark: SparkSession, observations: str, run_id: str) -> list[tup
     return sorted((row["order_id"], list(row["failed_fingerprints"])) for row in rows)
 
 
+def _assert_summary_metrics(spark: SparkSession, tables: _Tables, run: int) -> None:
+    """
+    Asserts that the summary metrics of the run are written, with check metrics, at the run time of its observations.
+
+    The metrics row and the observations of a run join on (*run_id*, *run_time*), so both must carry the run time.
+    """
+    run_id = f"run-{run}"
+    expected_run_time = _epoch(RUN_TIMES[run - 1])
+    metrics = spark.table(tables.metrics).where(F.col("run_id") == run_id)
+    metric_names = {row["metric_name"] for row in metrics.select("metric_name").collect()}
+    assert "check_metrics" in metric_names, f"No summary metrics written for {run_id}; metric names {metric_names}"
+    metric_run_times = {
+        row["epoch"] for row in metrics.select(F.col("run_time").cast("long").alias("epoch")).distinct().collect()
+    }
+    observation_run_times = {
+        row["epoch"]
+        for row in spark.table(tables.observations)
+        .where(F.col("run_id") == run_id)
+        .select(F.col("run_time").cast("long").alias("epoch"))
+        .distinct()
+        .collect()
+    }
+    assert metric_run_times == {expected_run_time}
+    assert observation_run_times == {expected_run_time}
+
+
 def _versions(spark: SparkSession, history: str) -> list[tuple[int, list[str], int, int | None]]:
     rows = (
         spark.table(history)
@@ -269,6 +295,7 @@ def test_issue_tracking_multi_run_batch_save(ws, spark, make_schema, make_random
         _save_run(ws, spark, issue_history, tables, variant, run)
 
         assert _issue_rows(spark, tables.observations, f"run-{run}") == expected.observations[run - 1]
+        _assert_summary_metrics(spark, tables, run)
         _refresh_until(issue_history, spark, tables.history, expected.history[run - 1])
 
     # Valid rows over the three runs: 12 when appended, and the last run's 4 when overwritten. With quarantine the
