@@ -74,9 +74,9 @@ checks = [
         name="customer_id_is_not_null",
     ),
     DQRowRule(
-        check_func=check_funcs.is_in_range,
+        check_func=check_funcs.is_not_less_than,
         column="amount",
-        check_func_kwargs={"min_limit": 0},
+        check_func_kwargs={"limit": 0},
         criticality=Criticality.WARN,
         name="amount_not_negative",
     ),
