@@ -6,7 +6,14 @@ from io import BytesIO
 from typing import Any
 from unittest.mock import patch
 from pyspark.sql import DataFrame, functions as F
-from pyspark.sql.types import ArrayType, StructType
+from pyspark.sql.types import (
+    ArrayType,
+    IntegerType,
+    StringType,
+    StructField,
+    StructType,
+    TimestampType,
+)
 from pyspark.testing.utils import assertDataFrameEqual
 
 import pytest
@@ -857,3 +864,41 @@ def get_rule_set_fingerprint_from_checks(versioning_rules_checks: list[dict] | N
     if not versioning_rules_checks:
         return None
     return versioning_rules_checks[0].get("rule_set_fingerprint", None)
+
+
+# Shape of an issue history table: declared key columns, the tracked attribute and bookkeeping columns.
+# AUTO CDC sequences by struct(run_time[, sequence_by]), so __START_AT / __END_AT are structs; __END_AT is null while
+# a version is current.
+ISSUE_HISTORY_SCHEMA = StructType(
+    [
+        StructField("order_id", IntegerType(), nullable=True),
+        StructField("failed_fingerprints", ArrayType(StringType(), containsNull=False), nullable=False),
+        StructField("run_id", StringType(), nullable=False),
+        StructField("run_time", TimestampType(), nullable=False),
+        StructField(
+            "__START_AT", StructType([StructField("run_time", TimestampType(), nullable=False)]), nullable=True
+        ),
+        StructField("__END_AT", StructType([StructField("run_time", TimestampType(), nullable=False)]), nullable=True),
+    ]
+)
+
+
+@pytest.fixture
+def make_issue_table(spark, make_schema, make_random):
+    """
+    Factory writing a DataFrame to a new Delta table in a fresh schema of the test catalog.
+
+    Yields a callable *create(df) -> str* that returns the fully qualified table name. Tables are dropped by the
+    factory even when the test fails.
+    """
+
+    def create(df: DataFrame) -> str:
+        schema = make_schema(catalog_name=TEST_CATALOG)
+        full_name = f"{TEST_CATALOG}.{schema.name}.issue_{make_random(8).lower()}"
+        df.write.format("delta").mode("overwrite").saveAsTable(full_name)
+        return full_name
+
+    def delete(full_name: str) -> None:
+        spark.sql(f"DROP TABLE IF EXISTS {full_name}")
+
+    yield from factory("issue_table", create, delete)

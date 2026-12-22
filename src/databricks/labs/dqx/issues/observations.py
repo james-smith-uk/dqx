@@ -1,0 +1,302 @@
+"""Pure functions that build change-only issue observations from a checked DataFrame (spec section 5.1)."""
+
+from datetime import datetime
+from functools import reduce
+
+import pyspark.sql.functions as F
+from pyspark.sql import Column, DataFrame
+
+from databricks.labs.dqx.config import IssueTrackingConfig
+from databricks.labs.dqx.errors import InvalidParameterError
+from databricks.labs.dqx.reporting_columns import DefaultColumnNames
+from databricks.labs.dqx.rule import DQRowRule, DQRule
+from databricks.labs.dqx.schema.issue_tracking_schema import (
+    FAILED_FINGERPRINTS_COLUMN,
+    IS_DELETE_COLUMN,
+    RUN_ID_COLUMN,
+    RUN_TIME_COLUMN,
+)
+from databricks.labs.dqx.sql_utils import quote_column_name
+from databricks.labs.dqx.utils import safe_filter_expr
+
+_STRING_ARRAY_TYPE = "array<string>"
+_KEY_PREFIX = "_key_"
+_FAILED_COLUMN = "_failed"
+_CARRY_COLUMN = "_carry"
+_CARRIES_COLUMN = "_carries"
+_IS_DELETE_COLUMN = "_is_delete"
+_SEQUENCE_COLUMN = "_sequence"
+_LAST_COLUMN = "_last_failed"
+_EFFECTIVE_COLUMN = "_effective"
+_RECORDS_COLUMN = "_records"
+_STATES_COLUMN = "_states"
+_CHANGES_COLUMN = "_changes"
+
+
+def build_issue_observations(
+    checked_df: DataFrame,
+    config: IssueTrackingConfig,
+    checks: list[DQRule],
+    open_issues_df: DataFrame | None,
+    run_id: str,
+    run_time: datetime,
+    skipped_fingerprints: frozenset[str] = frozenset(),
+    errors_column: str = DefaultColumnNames.ERRORS.value,
+    warnings_column: str = DefaultColumnNames.WARNINGS.value,
+) -> DataFrame:
+    """
+    Builds the issue observations to append for one run (or one micro-batch).
+
+    An observation is produced only for a key whose effective failed set differs from its last known failed set.
+    The effective failed set is this run's failing row-level fingerprints, plus the last known fingerprints of
+    checks that were skipped in this run or whose *filter* excludes the row (those carry their previous state
+    forward). Deletes are produced only for keys with open issues.
+
+    Rows whose key columns contain a null are dropped, because a null key cannot identify a row. No warning is
+    logged for them, since counting the dropped rows would need an action on the DataFrame.
+
+    Without *sequence_by*, all records of a key in the batch are collected together, so the memory needed for a very
+    hot key within a single batch is bounded by executor memory.
+
+    Args:
+        checked_df: DataFrame returned by *apply_checks* (before any valid / quarantine split).
+        config: Issue tracking configuration.
+        checks: The checks applied to produce *checked_df*. Dataset-level checks are ignored.
+        open_issues_df: Last known failed set per open key, as returned by *read_open_issues*: the key columns
+            and *failed_fingerprints*. None when nothing is open yet.
+        run_id: Run identifier, the same as in the summary metrics table.
+        run_time: Run timestamp used for every observation of this run.
+        skipped_fingerprints: Rule fingerprints of checks skipped in this run.
+        errors_column: Name of the errors result column.
+        warnings_column: Name of the warnings result column.
+
+    Returns:
+        The observations, with the columns of *build_observation_schema*.
+
+    Raises:
+        InvalidParameterError: If *trace_source_rows* is set, which is not supported yet.
+        UnsafeSqlQueryError: If *apply_as_deletes* or a check filter is unsafe.
+    """
+    if config.trace_source_rows:
+        raise InvalidParameterError("Source-row tracing (trace_source_rows) is not supported yet for issue tracking.")
+
+    row_checks = [check for check in checks if isinstance(check, DQRowRule)]
+    tracked = frozenset(check.rule_fingerprint for check in row_checks)
+    tracked_skipped = frozenset(fingerprint for fingerprint in skipped_fingerprints if fingerprint in tracked)
+    filtered_checks = [
+        (check.rule_fingerprint, check.effective_filter) for check in row_checks if check.effective_filter
+    ]
+
+    keys_not_null = reduce(
+        lambda left, right: left & right, [F.col(quote_column_name(k)).isNotNull() for k in config.keys]
+    )
+    prepared = checked_df.where(keys_not_null).select(
+        *key_columns(config.keys),
+        *_row_expressions(
+            errors_column=errors_column,
+            warnings_column=warnings_column,
+            track_warnings=config.track_warnings,
+            tracked=tracked,
+            carry=_carry_fingerprints(tracked_skipped, filtered_checks),
+            apply_as_deletes=config.apply_as_deletes,
+            sequence_by=config.sequence_by,
+        ),
+    )
+
+    if config.sequence_by is None:
+        changes = _changes_without_sequence(prepared, config.keys, open_issues_df)
+    else:
+        changes = _changes_with_sequence(prepared, config.keys, open_issues_df)
+
+    return _project_observations(changes, config, run_id, run_time)
+
+
+def key_columns(keys: list[str]) -> list[Column]:
+    """Selects the declared key columns under internal names, so that any column name is safe to resolve."""
+    return [F.col(quote_column_name(key)).alias(internal_key_name(index)) for index, key in enumerate(keys)]
+
+
+def internal_key_name(index: int) -> str:
+    """Internal name of the key column at *index*."""
+    return f"{_KEY_PREFIX}{index}"
+
+
+def internal_key_names(keys: list[str]) -> list[str]:
+    """Internal names of the key columns, in declaration order."""
+    return [internal_key_name(index) for index in range(len(keys))]
+
+
+def original_key_columns(keys: list[str]) -> list[Column]:
+    """Restores the declared names of the key columns, from their internal names."""
+    return [F.col(internal_key_name(index)).alias(key) for index, key in enumerate(keys)]
+
+
+def _empty_fingerprints() -> Column:
+    return F.array().cast(_STRING_ARRAY_TYPE)
+
+
+def _string_array(values: list[str]) -> Column:
+    if not values:
+        return _empty_fingerprints()
+    return F.array(*[F.lit(value) for value in values])
+
+
+def _row_expressions(
+    errors_column: str,
+    warnings_column: str,
+    track_warnings: bool,
+    tracked: frozenset[str],
+    carry: Column,
+    apply_as_deletes: str | None,
+    sequence_by: str | None,
+) -> list[Column]:
+    """Per-row columns: failing fingerprints, carried fingerprints, the delete flag and the sequence value."""
+    result_parts = [_failed_fingerprints_of(F.col(errors_column), tracked)]
+    if track_warnings:
+        result_parts.append(_failed_fingerprints_of(F.col(warnings_column), tracked))
+    failed = F.array_sort(F.array_distinct(F.concat(*result_parts)))
+
+    expressions = [failed.alias(_FAILED_COLUMN), carry.alias(_CARRY_COLUMN)]
+    if apply_as_deletes is None:
+        expressions.append(F.lit(False).alias(_IS_DELETE_COLUMN))
+    else:
+        expressions.append(F.coalesce(safe_filter_expr(apply_as_deletes), F.lit(False)).alias(_IS_DELETE_COLUMN))
+    if sequence_by is not None:
+        expressions.append(F.col(quote_column_name(sequence_by)).alias(_SEQUENCE_COLUMN))
+    return expressions
+
+
+def _failed_fingerprints_of(results: Column, tracked: frozenset[str]) -> Column:
+    """Fingerprints of the non-skipped result items that belong to a tracked row-level check."""
+    tracked_array = _string_array(sorted(tracked))
+    not_skipped = F.filter(results, lambda item: ~F.coalesce(item["skipped"], F.lit(False)))
+    fingerprints = F.transform(not_skipped, lambda item: item["rule_fingerprint"])
+    tracked_only = F.filter(fingerprints, lambda fingerprint: F.array_contains(tracked_array, fingerprint))
+    return F.coalesce(tracked_only, _empty_fingerprints())
+
+
+def _carry_fingerprints(skipped: frozenset[str], filtered_checks: list[tuple[str, str]]) -> Column:
+    """Fingerprints whose previous state is carried forward for a row: skipped checks and filtered-out checks."""
+    terms = [F.lit(fingerprint) for fingerprint in sorted(skipped)]
+    terms.extend(
+        F.when(~F.coalesce(safe_filter_expr(filter_expr), F.lit(False)), F.lit(fingerprint))
+        for fingerprint, filter_expr in filtered_checks
+    )
+    if not terms:
+        return _empty_fingerprints()
+    return F.array_compact(F.array(*terms))
+
+
+def _next_state(previous: Column, failed: Column, carry: Column, is_delete: Column) -> Column:
+    """Effective failed set after a record: failing fingerprints plus carried ones still open; empty after a delete."""
+    open_set = F.array_sort(F.array_distinct(F.concat(failed, F.array_intersect(previous, carry))))
+    return F.when(is_delete, _empty_fingerprints()).otherwise(open_set)
+
+
+def _intersect_all(carries: Column) -> Column:
+    """Intersection of the carry arrays of a key's records: a check is carried only if no record evaluated it."""
+    return F.aggregate(
+        F.slice(carries, 2, F.size(carries) - 1),
+        F.element_at(carries, 1),
+        F.array_intersect,
+    )
+
+
+def _with_last_state(df: DataFrame, keys: list[str], open_issues_df: DataFrame | None) -> DataFrame:
+    """Adds the last known failed set of each key; empty when the key has no open issues."""
+    if open_issues_df is None:
+        return df.withColumn(_LAST_COLUMN, _empty_fingerprints())
+    last = open_issues_df.select(*key_columns(keys), F.col(FAILED_FINGERPRINTS_COLUMN).alias(_LAST_COLUMN))
+    joined = df.join(last, on=internal_key_names(keys), how="left")
+    return joined.withColumn(_LAST_COLUMN, F.coalesce(F.col(_LAST_COLUMN), _empty_fingerprints()))
+
+
+def _changes_without_sequence(prepared: DataFrame, keys: list[str], open_issues_df: DataFrame | None) -> DataFrame:
+    """Collapses the records of each key, then keeps the keys whose effective set changed.
+
+    A key fails a check if any of its records fails it. A check is carried forward only if every record carries it.
+    A key is a delete only if all of its records are deletes.
+    """
+    collapsed = prepared.groupBy(*internal_key_names(keys)).agg(
+        F.array_distinct(F.flatten(F.collect_list(_FAILED_COLUMN))).alias(_FAILED_COLUMN),
+        F.collect_list(_CARRY_COLUMN).alias(_CARRIES_COLUMN),
+        F.min(_IS_DELETE_COLUMN).alias(_IS_DELETE_COLUMN),
+    )
+    carried = collapsed.withColumn(_CARRY_COLUMN, _intersect_all(F.col(_CARRIES_COLUMN))).drop(_CARRIES_COLUMN)
+    with_last = _with_last_state(carried, keys, open_issues_df)
+    effective = with_last.withColumn(
+        _EFFECTIVE_COLUMN,
+        _next_state(F.col(_LAST_COLUMN), F.col(_FAILED_COLUMN), F.col(_CARRY_COLUMN), F.col(_IS_DELETE_COLUMN)),
+    )
+    return effective.where(F.col(_EFFECTIVE_COLUMN) != F.col(_LAST_COLUMN))
+
+
+def _changes_with_sequence(prepared: DataFrame, keys: list[str], open_issues_df: DataFrame | None) -> DataFrame:
+    """Orders the records of each key by sequence and keeps the ones that change the failed set.
+
+    Each record is compared with the effective set of the record before it (the first one with the last known set),
+    so a skipped or filtered-out check carries the state produced by the preceding record.
+    """
+    record = F.struct(
+        F.col(_SEQUENCE_COLUMN).alias("sequence"),
+        F.col(_FAILED_COLUMN).alias("failed"),
+        F.col(_CARRY_COLUMN).alias("carry"),
+        F.col(_IS_DELETE_COLUMN).alias("is_delete"),
+    )
+    grouped = prepared.groupBy(*internal_key_names(keys)).agg(
+        F.sort_array(F.collect_list(record)).alias(_RECORDS_COLUMN)
+    )
+    with_last = _with_last_state(grouped, keys, open_issues_df)
+
+    # Fold over the ordered records. The accumulator starts with the last known set and gains one state per record,
+    # so element i of the states is the set after record i (and element i - 1 the set before it).
+    states = with_last.withColumn(
+        _STATES_COLUMN,
+        F.aggregate(
+            F.col(_RECORDS_COLUMN),
+            F.array(F.col(_LAST_COLUMN)),
+            lambda acc, rec: F.concat(
+                acc,
+                F.array(_next_state(F.element_at(acc, -1), rec["failed"], rec["carry"], rec["is_delete"])),
+            ),
+        ),
+    )
+    paired = states.withColumn(
+        _CHANGES_COLUMN,
+        F.transform(
+            F.sequence(F.lit(1), F.size(F.col(_RECORDS_COLUMN))),
+            lambda index: F.struct(
+                F.element_at(F.col(_RECORDS_COLUMN), index).alias("record"),
+                F.element_at(F.col(_STATES_COLUMN), index).alias("previous"),
+                F.element_at(F.col(_STATES_COLUMN), index + 1).alias("current"),
+            ),
+        ),
+    )
+    changed = paired.withColumn(
+        _CHANGES_COLUMN,
+        F.filter(F.col(_CHANGES_COLUMN), lambda change: change["previous"] != change["current"]),
+    )
+    exploded = changed.select(*internal_key_names(keys), F.explode(F.col(_CHANGES_COLUMN)).alias("change"))
+    return exploded.select(
+        *internal_key_names(keys),
+        F.col("change").getField("current").alias(_EFFECTIVE_COLUMN),
+        F.col("change").getField("record").getField("is_delete").alias(_IS_DELETE_COLUMN),
+        F.col("change").getField("record").getField("sequence").alias(_SEQUENCE_COLUMN),
+    )
+
+
+def _project_observations(
+    changes: DataFrame, config: IssueTrackingConfig, run_id: str, run_time: datetime
+) -> DataFrame:
+    """Selects the observation columns in *build_observation_schema* order, with the declared names."""
+    columns: list[Column] = [
+        *original_key_columns(config.keys),
+        F.col(_EFFECTIVE_COLUMN).alias(FAILED_FINGERPRINTS_COLUMN),
+        F.lit(run_id).alias(RUN_ID_COLUMN),
+        F.lit(run_time).alias(RUN_TIME_COLUMN),
+    ]
+    if config.apply_as_deletes is not None:
+        columns.append(F.col(_IS_DELETE_COLUMN).alias(IS_DELETE_COLUMN))
+    if config.sequence_by is not None:
+        columns.append(F.col(_SEQUENCE_COLUMN).alias(config.sequence_by))
+    return changes.select(*columns)
