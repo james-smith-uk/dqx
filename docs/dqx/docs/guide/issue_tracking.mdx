@@ -1,0 +1,303 @@
+---
+title: Issue Tracking
+sidebar_position: 310.5
+---
+
+import { FeatureLifecycleStage, FeatureTags } from '@site/src/components/FeatureTags';
+
+# Issue Tracking
+
+{/* Add <AvailableSinceVersion version="..." heading={false} /> once the release version is known. */}
+<FeatureTags>
+  <FeatureLifecycleStage stage="beta" heading={false} />
+</FeatureTags>
+
+Summary metrics tell you how many rows failed a check on each run. Issue tracking records what happens to each issue afterwards, per row and per check. It answers:
+
+- When did this row start failing this check, and when was the issue resolved?
+- Was it resolved because the data was fixed, the row was deleted, or the rule was changed or removed?
+- Does a resolved issue come back?
+- How long do issues stay open?
+
+Issue tracking is opt-in. Runs that do not enable it write nothing extra.
+
+## Overview
+
+The checked data alone cannot answer these questions. A passing row carries no run metadata, and a removed rule looks the same as a fix. DQX therefore records the history at check time, in three steps:
+
+```mermaid
+flowchart LR
+    A[DQ checks run] -->|change-only observations| B[(Observations table)]
+    B -->|AUTO CDC, refreshed on update| C[(Issue history table, SCD Type 2)]
+    C -->|one row per key and check| D[(Episodes view)]
+    C -.->|open issues read at the next run| A
+```
+
+1. **Observations.** When checks run, DQX compares each key's failed checks with the last known set for that key. It appends an observation only when the set changes. A row that stays clean, or keeps failing the same checks, writes nothing.
+2. **History.** A standalone streaming table, created with an inline `FLOW AUTO CDC` statement, reads the observations and keeps one SCD Type 2 version per key for each change of its failed set. Each version has `__START_AT` and `__END_AT`. A key that is absent from a run keeps its open issues, because absence is not evidence of resolution.
+3. **Episodes.** `build_issue_episodes`, or the equivalent view, explodes the failed set of each version and compares consecutive versions. The result has one row per key and check for each episode, with `valid_from`, `valid_to`, the opening and resolving run ids, and a `resolution_reason`:
+   - `PASSED`: the key was evaluated, the check was not skipped, and it no longer fails.
+   - `ROW_DELETED`: the key was deleted.
+   - `RULE_CHANGED`: a check with the same name now has a different fingerprint.
+   - `RULE_REMOVED`: the check is absent from the rule set of the closing run.
+
+   `resolution_reason` is null while an episode is open.
+
+## Requirements
+
+- **Summary metrics.** Issue tracking needs a `DQMetricsObserver` on the engine and a `metrics_config` table on every save. The episodes read check names and the rule set of the closing run from the summary metrics table. See [Summary Metrics](/docs/guide/summary_metrics).
+- **Compute.** Creating and refreshing the history table needs serverless compute (`spark.sql`, DBR 18.1+ or serverless environment 5+) or a SQL warehouse set with `warehouse_id`. Classic clusters cannot create or refresh standalone streaming tables. DQX raises `InvalidConfigError` before it writes anything in that case.
+- **Beta AUTO CDC.** The inline `CREATE OR REFRESH STREAMING TABLE ... FLOW AUTO CDC` statement that DQX generates is a Databricks Beta feature. It requires DBR 17.3+ on the Preview pipelines channel.
+- **Batch input.** The engine's save methods accept batch input only. For streaming, see [Using issue tracking in your own foreachBatch or pipeline sink](#using-issue-tracking-in-your-own-foreachbatch-or-pipeline-sink).
+- **Unity Catalog tables.** The observations and history locations are three-part table names and must be different tables.
+- **Keys.** Key columns must identify a row. Key values are stored in the observations and history tables, so treat them as sensitive if they are personal data.
+
+## Programmatic usage
+
+### Configure issue tracking
+
+`IssueTrackingConfig` describes one dataset. Each dataset has its own observations table and its own history table.
+
+```python
+from databricks.sdk import WorkspaceClient
+
+from databricks.labs.dqx import check_funcs
+from databricks.labs.dqx.config import InputConfig, IssueTrackingConfig, OutputConfig
+from databricks.labs.dqx.engine import DQEngine
+from databricks.labs.dqx.issues import DQIssueHistory
+from databricks.labs.dqx.metrics_observer import DQMetricsObserver
+from databricks.labs.dqx.rule import Criticality, DQRowRule
+
+ws = WorkspaceClient()
+
+config = IssueTrackingConfig(
+    keys=["order_id"],
+    observations_config=OutputConfig(location="main.dq.orders_issue_observations"),
+    history_location="main.dq.orders_issue_history",
+)
+issue_history = DQIssueHistory(ws, spark, config)  # spark is the active SparkSession
+
+engine = DQEngine(
+    ws,
+    spark=spark,
+    observer=DQMetricsObserver(name="orders"),
+    issue_history=issue_history,
+)
+```
+
+The main fields of `IssueTrackingConfig` are:
+
+| Field | Default | Description |
+|---|---|---|
+| `keys` | required | Primary-key columns of the dataset. They are copied into the observations as flat columns. |
+| `observations_config` | required | `OutputConfig` of the observations table. The mode must be `append`. |
+| `history_location` | required | Name of the SCD Type 2 history table. |
+| `apply_as_deletes` | `None` | SQL predicate on the input rows that marks a record as a delete, for example `"op = 'D'"`. |
+| `sequence_by` | `None` | Input column that orders several records of one key within a run. It cannot be a key column. |
+| `track_warnings` | `True` | Track warning-level checks as well as error-level checks. Set to `False` to track errors only. |
+| `refresh_interval` | `"5 MINUTES"` | Minimum interval between event-driven refreshes of the history table. Use whole minutes or hours. |
+| `warehouse_id` | `None` | SQL warehouse that creates and refreshes the history table. Without it, DQX uses `spark.sql` on serverless compute. |
+| `observation_retention_days` | `90` | Validated and stored. The retention step is not implemented yet, see [Limitations](#limitations). |
+| `trace_source_rows` | `False` | Not available yet, see [Limitations](#limitations). |
+
+### Apply checks and save
+
+With an issue history, the batch save methods append the observations of the run and create the history table on the first save. The observations table is created on the first save too.
+
+```python
+checks = [
+    DQRowRule(check_func=check_funcs.is_not_null, column="order_id", criticality=Criticality.ERROR),
+    DQRowRule(
+        check_func=check_funcs.is_in_range,
+        column="amount",
+        check_func_kwargs={"min_limit": 0},
+        criticality=Criticality.WARN,
+    ),
+]
+
+engine.apply_checks_and_save_in_table(
+    input_config=InputConfig(location="main.sales.orders"),
+    output_config=OutputConfig(location="main.sales.orders_checked"),
+    checks=checks,
+    metrics_config=OutputConfig(location="main.dq.orders_metrics"),
+)
+```
+
+`apply_checks_by_metadata_and_save_in_table` works the same way with checks defined as dictionaries.
+
+To look at the generated statement, or to run it yourself, use `get_ddl()`:
+
+```python
+print(issue_history.get_ddl())
+```
+
+`create()` creates the history table. It needs the observations table to exist, so run it after the first save. `refresh()` refreshes the history table now instead of waiting for the trigger:
+
+```python
+issue_history.create()
+issue_history.refresh()
+```
+
+## Reading the history and episodes
+
+`build_issue_episodes` turns the history table into one row per key and check episode. It takes the history table, the summary metrics table and the configuration:
+
+```python
+from databricks.labs.dqx.issues import build_issue_episodes
+
+history_df = spark.table(config.history_location)
+metrics_df = spark.table("main.dq.orders_metrics")
+
+episodes_df = build_issue_episodes(history_df, metrics_df, config)
+episodes_df.where("is_current").show()  # issues that are open now
+```
+
+The episode columns are the key columns, `rule_fingerprint`, `check_name`, `valid_from`, `valid_to`, `is_current`, `opened_run_id`, `resolved_run_id` and `resolution_reason`.
+
+To expose the same result to SQL users, create a view. `build_episode_view_ddl` returns the statement:
+
+```python
+from databricks.labs.dqx.issues import build_episode_view_ddl
+
+spark.sql(
+    build_episode_view_ddl(
+        config,
+        metrics_location="main.dq.orders_metrics",
+        view_location="main.dq.orders_issue_episodes",
+    )
+)
+```
+
+The view is a query over the tables, so it returns what the history table holds when it is queried. For example, to get the average time to resolve per check:
+
+```sql
+SELECT check_name, avg(timestampdiff(HOUR, valid_from, valid_to)) AS avg_hours_to_resolve
+FROM main.dq.orders_issue_episodes
+WHERE resolution_reason = 'PASSED'
+GROUP BY check_name
+```
+
+## Using issue tracking in your own foreachBatch or pipeline sink
+
+The engine's save methods accept batch input only. For a Structured Streaming `foreachBatch` sink, or a `foreach_batch_sink` in a Lakeflow pipeline, use the same building blocks inside the sink function. Each micro-batch is a plain batch, so the logic is the same as for a batch run.
+
+1. `apply_checks_and_report_skipped` applies the checks. It also returns the fingerprints of the checks that were skipped in this run, so that they carry their state forward.
+2. `read_open_issues` reads the last known failed set of every open key.
+3. `build_issue_observations` builds the change-only observations of the batch.
+4. Append the observations to the observations table.
+
+```python
+from datetime import datetime, timezone
+
+from databricks.labs.dqx.checks_serializer import deserialize_checks
+from databricks.labs.dqx.engine import DQEngine
+from databricks.labs.dqx.io import save_dataframe_as_table
+from databricks.labs.dqx.issues import build_issue_observations, read_open_issues
+from databricks.labs.dqx.metrics_observer import DQMetricsObserver
+
+# config and issue_history are the ones configured above.
+observer = DQMetricsObserver(name="orders")
+engine = DQEngine(ws, spark=spark, observer=observer)
+
+# The same checks as dictionaries, for the summary metrics, and as DQRule objects, for the observations.
+checks_dicts = [
+    {"criticality": "error", "check": {"function": "is_not_null", "arguments": {"column": "order_id"}}},
+]
+rules = deserialize_checks(checks_dicts)
+
+
+def write_batch(batch_df, batch_id):
+    (checked_df, _observation), skipped = engine.apply_checks_and_report_skipped(batch_df, rules)
+
+    # Write checked_df to your output table as usual.
+
+    observations = build_issue_observations(
+        checked_df,
+        config,
+        rules,
+        read_open_issues(spark, config),
+        observer.id,
+        datetime.now(timezone.utc),
+        skipped,
+    )
+    save_dataframe_as_table(observations, config.observations_config)
+
+    if not issue_history.history_exists():
+        issue_history.create()
+```
+
+Some points to note:
+
+- `observer.id` is the run id. Use the same observer for every batch of the query, so the run id matches the summary metrics table. Write the summary metrics for each batch with `engine.compute_summary_metrics(checked_df, checks=checks_dicts)`, as described in the foreachBatch section of [Summary Metrics](/docs/guide/summary_metrics).
+- Take the run time per micro-batch, as in the example. A fixed run time would make all micro-batches tie.
+- `checked_df` is read twice, once for the output and once for the observations. On serverless compute the checks are evaluated twice, because caching is not supported there. See [Behaviour notes](#behaviour-notes).
+- In a pipeline, the observations and history tables are outside the pipeline graph, so use fully qualified names for them. The open-issue lookup reads the history table, which is not a cycle, because the history table is not part of the pipeline.
+
+## Workflow configuration
+
+Issue tracking is configured per run configuration in the workflow YAML, under `issue_tracking`. It needs a `metrics_config` in the same run configuration.
+
+```yaml
+run_configs:
+  - name: orders
+    input_config:
+      location: main.sales.orders
+    output_config:
+      location: main.sales.orders_checked
+    checks_location: main.dq.orders_checks
+    metrics_config:
+      location: main.dq.orders_metrics
+    issue_tracking:
+      keys: [order_id]
+      observations_config:
+        location: main.dq.orders_issue_observations
+      history_location: main.dq.orders_issue_history
+      apply_as_deletes: "op = 'D'"       # optional
+      sequence_by: updated_at            # optional
+      track_warnings: true
+      refresh_interval: "5 MINUTES"
+      warehouse_id: "1234567890abcdef"   # optional, otherwise serverless compute
+      observation_retention_days: 90     # validated; the retention step is not implemented yet
+```
+
+## Sink-pattern guidance
+
+Observations are built at check time, so the history is correct whatever the sink does to the checked rows. The sink still determines how keys and sequence values should be set:
+
+| Your sink | Wiring | Notes |
+|---|---|---|
+| Append-only | Default | A bad record is never fixed in place. An issue resolves when a later record for the same key passes. |
+| SCD1 upsert | Default, plus `apply_as_deletes` if the feed carries deletes | Incremental batches only touch changed keys. Untouched keys keep their state. |
+| SCD2 | Keys are the business key, not the key plus the version | An issue resolves when a newer version of the key passes. Set `sequence_by` so that late older versions are ordered correctly. |
+| Overwrite or full snapshot | Default | A key missing from a snapshot is not a resolution, so its issues stay open unless a delete signal is provided. |
+
+## Behaviour notes
+
+- **Change-only writes.** An observation is written only when the failed set of a key changes. Clean keys, and keys that keep failing the same checks, write nothing. The history records when an issue opened, changed and resolved. It has no per-run occurrence count.
+- **Skipped checks and rows outside a filter carry state forward.** A check that is skipped in a run, or whose `filter` excludes the row, keeps the state it had for that key. A run in which the check did not evaluate the row does not close its issue.
+- **Keys absent from a run keep their issues open.** Absence is not evidence of resolution.
+- **Null keys are excluded.** A row with a null in any key column is not tracked. No warning is logged for it.
+- **Several records for one key in a batch.** Without `sequence_by`, the records are collapsed. The key fails a check if any of its records fails it. A check is carried forward only if every record carries it. The key is a delete only if all of its records are deletes. With `sequence_by`, the records are applied in order, and each change of the failed set is written.
+- **Deletes.** With `apply_as_deletes`, a delete closes the open issues of the key with reason `ROW_DELETED`. A delete of a key with no open issues writes nothing. A delete does not leave a version with an empty failed set. The version ends, and there is no tombstone.
+- **Late and out-of-order records.** AUTO CDC orders versions by `run_time` and then `sequence_by`. A late record creates a historical version; it is not dropped. A record whose failed set equals that of the current version updates the current version's `run_id` and `run_time` in place, and creates no version.
+- **Refresh is asynchronous.** The history table refreshes itself with `TRIGGER ON UPDATE AT MOST EVERY <refresh_interval>`. The minimum interval is one minute. In testing, an observation appended by a run was in the history about 2 to 3 minutes later. The open-issue lookup reads observations that the history has not processed yet, so the next run is correct before the history catches up.
+- **Refresh and create when busy.** If the history table is already being refreshed, `refresh()` logs a warning and returns, because the running refresh applies the change. `create()` raises `IssueHistoryBusyError`. When the first save finds the table busy, it logs this and creates the table on a later run. No public helper waits for a refresh to finish yet.
+- **Compute path.** `refresh()` on a SQL warehouse runs with `ASYNC`. Through `spark.sql` on serverless compute, the refresh is synchronous.
+- **Retention and `skipChangeCommits`.** The history table reads the observations with `skipChangeCommits`, so a delete on the observations table does not fail the flow. The history table itself is kept indefinitely. Removing observations older than `observation_retention_days` is planned, but nothing deletes observations yet.
+- **Concurrent saves of the same dataset are not supported.** The observations of one run are computed from the open issues read before the other run's observations are appended.
+- **Without caching, checks are evaluated twice.** With an issue history, the engine caches the checked data, so the output and the observations come from one evaluation. Where caching is not supported, including serverless compute, the checks run twice. A nondeterministic source can then make the observations differ from the written output. Set `use_cached_result=False` to skip caching explicitly.
+- **One history per dataset.** Each dataset needs its own observations and history tables. An engine with an issue history rejects multi-dataset saves such as `apply_checks_and_save_in_tables`.
+- **Run id.** An engine uses the same run id for every save it makes, because the run id belongs to the engine instance. The observations, the summary metrics and the episodes are joined on this id. Create a new engine, with a new observer, for each run, as the demo does.
+- **Run time.** The engine takes the run time of a batch run from the Spark server clock, once per run.
+- **Warnings.** Error-level and warning-level checks are tracked by default. Set `track_warnings=False` to track errors only.
+
+## Limitations
+
+This feature is in beta, and its API may change. The following are not available yet:
+
+- **Dataset-level checks.** `DQDatasetRule` checks are not tracked. Planned: tracking at check grain, from the per-check counts of the summary metrics.
+- **Source-row tracing.** `trace_source_rows=True` raises `InvalidParameterError`. Planned: capturing the source row of the opening and resolving record.
+- **Retention.** `observation_retention_days` is validated and stored, but no vacuum step runs. Planned: a step that removes observations older than the retention period.
+- **Streaming input in the engine.** The engine's save methods reject streaming input. Use your own `foreachBatch` or pipeline sink, as described above.
+- **Central issue-tracking pipeline.** Planned for v2: one pipeline holding the history flows of all tracked datasets. Today each history table is its own streaming table, and each one runs on its own system-managed serverless pipeline, which costs more when many datasets are tracked.
+- **Triage and UI.** Acknowledging, assigning or muting issues, and the Studio UI, are out of scope for this feature.
