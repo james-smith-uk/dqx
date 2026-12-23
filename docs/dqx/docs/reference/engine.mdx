@@ -41,7 +41,7 @@ spark = DatabricksSession.builder.getOrCreate()
 dq_engine = DQEngine(ws, spark)
 ```
 
-The optional `issue_history` argument of `DQEngine` (beta) enables row-level issue resolution tracking for one dataset. Pass a `DQIssueHistory` for that dataset; saves then need a `metrics_config` and batch input, as streaming input is not supported yet. Each dataset should have its own `DQEngine` and `run_id`, because the summary metrics of one run are identified by its `run_id` and `run_time`. A custom core `engine` that overrides `apply_checks` or `apply_checks_by_metadata` is rejected with an issue history, because their result does not report the skipped checks; override `apply_checks_unobserved` instead.
+The optional `issue_history` argument of `DQEngine` (beta) enables row-level issue resolution tracking for one dataset. Pass a `DQIssueHistory` for that dataset; saves then need a `metrics_config`, and streaming input needs a checkpoint location for the issue observations. Each dataset should have its own `DQEngine` and `run_id`, because the summary metrics of one run are identified by its `run_id` and `run_time`. A custom core `engine` that overrides `apply_checks` or `apply_checks_by_metadata` is rejected with an issue history, because their result does not report the skipped checks; override `apply_checks_unobserved` instead.
 
 Timestamp limits in checks use the Spark session time zone, not your machine's, so a check flags the same rows over Databricks Connect as on a cluster. See [timestamp limits and time zones](/docs/reference/quality_checks#timestamp-limits-and-time-zones).
 
