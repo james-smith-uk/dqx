@@ -1,4 +1,5 @@
-from unittest.mock import create_autospec
+from collections.abc import Callable
+from unittest.mock import MagicMock, create_autospec
 
 import pytest
 from pyspark.errors import PySparkException
@@ -17,10 +18,15 @@ from databricks.sdk.service.sql import (
     StatementStatus,
 )
 
+from databricks.labs.dqx.config import IssueTrackingConfig
 from databricks.labs.dqx.errors import ComputationError, InvalidConfigError, MissingResourceError
+from databricks.labs.dqx.errors import IssueHistoryBusyError as CanonicalBusyError
+from databricks.labs.dqx.issues import IssueHistoryBusyError as ExportedBusyError
 from databricks.labs.dqx.issues import history
 from databricks.labs.dqx.issues.ddl import build_history_ddl
 from databricks.labs.dqx.issues.history import DQIssueHistory, IssueHistoryBusyError
+
+MakeConfig = Callable[..., IssueTrackingConfig]
 
 OBSERVATIONS = "main.dq.orders_observations"
 HISTORY = "main.dq.orders_history"
@@ -65,13 +71,17 @@ def spark() -> SparkSession:
     return session
 
 
-def test_get_ddl_returns_generated_statement(ws, spark, make_issue_tracking_config):
+def test_get_ddl_returns_generated_statement(
+    ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig
+) -> None:
     config = make_issue_tracking_config(apply_as_deletes="op = 'D'")
 
     assert DQIssueHistory(ws, spark, config).get_ddl() == build_history_ddl(config)
 
 
-def test_create_on_warehouse_submits_ddl_and_waits_for_success(ws, spark, make_issue_tracking_config):
+def test_create_on_warehouse_submits_ddl_and_waits_for_success(
+    ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig
+) -> None:
     config = make_issue_tracking_config(warehouse_id=WAREHOUSE_ID)
 
     DQIssueHistory(ws, spark, config).create()
@@ -85,32 +95,41 @@ def test_create_on_warehouse_submits_ddl_and_waits_for_success(ws, spark, make_i
     spark.sql.assert_not_called()
 
 
-def test_create_fails_when_observations_table_is_missing(ws, spark, make_issue_tracking_config):
+def test_create_fails_when_observations_table_is_missing(
+    ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig
+) -> None:
     spark.catalog.tableExists.return_value = False
 
-    with pytest.raises(MissingResourceError, match="ensure_observations_table"):
+    with pytest.raises(MissingResourceError, match="ensure_observations_table") as error:
         DQIssueHistory(ws, spark, make_issue_tracking_config(warehouse_id=WAREHOUSE_ID)).create()
 
+    assert OBSERVATIONS not in str(error.value)
     spark.catalog.tableExists.assert_called_once_with(OBSERVATIONS)
     ws.statement_execution.execute_statement.assert_not_called()
     spark.sql.assert_not_called()
 
 
-def test_refresh_on_warehouse_uses_async(ws, spark, make_issue_tracking_config):
+def test_refresh_on_warehouse_uses_async(
+    ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig
+) -> None:
     DQIssueHistory(ws, spark, make_issue_tracking_config(warehouse_id=WAREHOUSE_ID)).refresh()
 
     assert ws.statement_execution.execute_statement.call_args.kwargs["statement"] == REFRESH_ASYNC
     spark.sql.assert_not_called()
 
 
-def test_refresh_on_serverless_runs_synchronously_through_spark(ws, spark, make_issue_tracking_config):
+def test_refresh_on_serverless_runs_synchronously_through_spark(
+    ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig
+) -> None:
     DQIssueHistory(ws, spark, make_issue_tracking_config(), environ=SERVERLESS_ENV).refresh()
 
     spark.sql.assert_called_once_with(REFRESH_SYNC)
     ws.statement_execution.execute_statement.assert_not_called()
 
 
-def test_create_on_serverless_runs_ddl_through_spark(ws, spark, make_issue_tracking_config):
+def test_create_on_serverless_runs_ddl_through_spark(
+    ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig
+) -> None:
     config = make_issue_tracking_config()
 
     DQIssueHistory(ws, spark, config, environ=SERVERLESS_ENV).create()
@@ -119,7 +138,9 @@ def test_create_on_serverless_runs_ddl_through_spark(ws, spark, make_issue_track
     ws.statement_execution.execute_statement.assert_not_called()
 
 
-def test_serverless_marker_overrides_runtime_version(ws, spark, make_issue_tracking_config):
+def test_serverless_marker_overrides_runtime_version(
+    ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig
+) -> None:
     environ = {**CLASSIC_ENV, "IS_SERVERLESS": "1"}
 
     DQIssueHistory(ws, spark, make_issue_tracking_config(), environ=environ).refresh()
@@ -127,15 +148,20 @@ def test_serverless_marker_overrides_runtime_version(ws, spark, make_issue_track
     spark.sql.assert_called_once_with(REFRESH_SYNC)
 
 
-def test_create_on_classic_compute_without_warehouse_raises(ws, spark, make_issue_tracking_config):
+def test_create_on_classic_compute_without_warehouse_raises(
+    ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig
+) -> None:
     with pytest.raises(InvalidConfigError, match="warehouse_id"):
         DQIssueHistory(ws, spark, make_issue_tracking_config(), environ=CLASSIC_ENV).create()
 
+    spark.catalog.tableExists.assert_not_called()
     spark.sql.assert_not_called()
     ws.statement_execution.execute_statement.assert_not_called()
 
 
-def test_refresh_on_classic_compute_without_warehouse_raises(ws, spark, make_issue_tracking_config):
+def test_refresh_on_classic_compute_without_warehouse_raises(
+    ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig
+) -> None:
     with pytest.raises(InvalidConfigError, match="serverless"):
         DQIssueHistory(ws, spark, make_issue_tracking_config(), environ=CLASSIC_ENV).refresh()
 
@@ -143,8 +169,8 @@ def test_refresh_on_classic_compute_without_warehouse_raises(ws, spark, make_iss
 
 
 def test_validate_execution_environment_rejects_classic_compute_without_warehouse(
-    ws, spark, make_issue_tracking_config
-):
+    ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig
+) -> None:
     with pytest.raises(InvalidConfigError, match="warehouse_id"):
         DQIssueHistory(ws, spark, make_issue_tracking_config(), environ=CLASSIC_ENV).validate_execution_environment()
 
@@ -152,24 +178,32 @@ def test_validate_execution_environment_rejects_classic_compute_without_warehous
     ws.statement_execution.execute_statement.assert_not_called()
 
 
-def test_validate_execution_environment_accepts_serverless_without_warehouse(ws, spark, make_issue_tracking_config):
+def test_validate_execution_environment_accepts_serverless_without_warehouse(
+    ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig
+) -> None:
     DQIssueHistory(ws, spark, make_issue_tracking_config(), environ=SERVERLESS_ENV).validate_execution_environment()
 
 
-def test_validate_execution_environment_accepts_classic_compute_with_warehouse(ws, spark, make_issue_tracking_config):
+def test_validate_execution_environment_accepts_classic_compute_with_warehouse(
+    ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig
+) -> None:
     DQIssueHistory(
         ws, spark, make_issue_tracking_config(warehouse_id=WAREHOUSE_ID), environ=CLASSIC_ENV
     ).validate_execution_environment()
 
 
-def test_classic_compute_with_warehouse_uses_statement_api(ws, spark, make_issue_tracking_config):
+def test_classic_compute_with_warehouse_uses_statement_api(
+    ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig
+) -> None:
     DQIssueHistory(ws, spark, make_issue_tracking_config(warehouse_id=WAREHOUSE_ID), environ=CLASSIC_ENV).refresh()
 
     assert ws.statement_execution.execute_statement.call_args.kwargs["statement"] == REFRESH_ASYNC
     spark.sql.assert_not_called()
 
 
-def test_failed_warehouse_statement_raises_without_statement_text(ws, spark, make_issue_tracking_config):
+def test_failed_warehouse_statement_raises_without_statement_text(
+    ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig
+) -> None:
     ws.statement_execution.execute_statement.return_value = statement_response(
         StatementState.FAILED, error_code="BAD_REQUEST"
     )
@@ -183,14 +217,18 @@ def test_failed_warehouse_statement_raises_without_statement_text(ws, spark, mak
     assert "order_id" not in str(error.value)
 
 
-def test_cancelled_warehouse_statement_raises(ws, spark, make_issue_tracking_config):
+def test_cancelled_warehouse_statement_raises(
+    ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig
+) -> None:
     ws.statement_execution.execute_statement.return_value = statement_response(StatementState.CANCELED)
 
     with pytest.raises(ComputationError, match="CANCELED"):
         DQIssueHistory(ws, spark, make_issue_tracking_config(warehouse_id=WAREHOUSE_ID)).refresh()
 
 
-def test_warehouse_statement_is_polled_until_terminal(ws, spark, make_issue_tracking_config, monkeypatch):
+def test_warehouse_statement_is_polled_until_terminal(
+    ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(history, "STATEMENT_POLL_SECONDS", 0)
     ws.statement_execution.execute_statement.return_value = statement_response(StatementState.PENDING)
     ws.statement_execution.get_statement.side_effect = [
@@ -204,14 +242,19 @@ def test_warehouse_statement_is_polled_until_terminal(ws, spark, make_issue_trac
     assert ws.statement_execution.get_statement.call_count == 2
 
 
-def test_history_exists_checks_history_table(ws, spark, make_issue_tracking_config):
+def test_history_exists_checks_history_table(
+    ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig
+) -> None:
     spark.catalog.tableExists.return_value = True
 
     assert DQIssueHistory(ws, spark, make_issue_tracking_config()).history_exists() is True
     spark.catalog.tableExists.assert_called_once_with(HISTORY)
 
 
-def test_ensure_observations_table_creates_empty_table_when_missing(ws, spark, make_issue_tracking_config):
+@pytest.mark.parametrize("apply_as_deletes", [None, "op = 'D'"])
+def test_ensure_observations_table_creates_empty_table_when_missing(
+    ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig, apply_as_deletes: str | None
+) -> None:
     spark.catalog.tableExists.return_value = False
     created = create_autospec(DataFrame, instance=True)
     created.isStreaming = False
@@ -219,9 +262,9 @@ def test_ensure_observations_table_creates_empty_table_when_missing(ws, spark, m
     key_fields = [StructField("order_id", StringType(), nullable=False)]
     sequence_field = StructField("updated_at", LongType())
 
-    DQIssueHistory(ws, spark, make_issue_tracking_config(sequence_by="updated_at")).ensure_observations_table(
-        key_fields, sequence_field
-    )
+    DQIssueHistory(
+        ws, spark, make_issue_tracking_config(sequence_by="updated_at", apply_as_deletes=apply_as_deletes)
+    ).ensure_observations_table(key_fields, sequence_field)
 
     rows, schema = spark.createDataFrame.call_args.args
     assert rows == []
@@ -230,13 +273,16 @@ def test_ensure_observations_table_creates_empty_table_when_missing(ws, spark, m
         "failed_fingerprints",
         "run_id",
         "run_time",
+        *(["is_delete"] if apply_as_deletes is not None else []),
         "updated_at",
     ]
     saves = [recorded for recorded in created.mock_calls if recorded[0].endswith("saveAsTable")]
     assert [recorded.args for recorded in saves] == [(OBSERVATIONS,)]
 
 
-def test_ensure_observations_table_leaves_existing_table_untouched(ws, spark, make_issue_tracking_config):
+def test_ensure_observations_table_leaves_existing_table_untouched(
+    ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig
+) -> None:
     spark.catalog.tableExists.return_value = True
 
     DQIssueHistory(ws, spark, make_issue_tracking_config()).ensure_observations_table(
@@ -246,7 +292,9 @@ def test_ensure_observations_table_leaves_existing_table_untouched(ws, spark, ma
     spark.createDataFrame.assert_not_called()
 
 
-def test_refresh_on_warehouse_is_skipped_when_table_is_busy(ws, spark, make_issue_tracking_config):
+def test_refresh_on_warehouse_is_skipped_when_table_is_busy(
+    ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig
+) -> None:
     ws.statement_execution.execute_statement.return_value = statement_response(
         StatementState.FAILED, error_code="BAD_REQUEST", error_message=BUSY_WAREHOUSE_MESSAGE
     )
@@ -256,7 +304,9 @@ def test_refresh_on_warehouse_is_skipped_when_table_is_busy(ws, spark, make_issu
     ws.statement_execution.execute_statement.assert_called_once()
 
 
-def test_refresh_on_serverless_is_skipped_when_table_is_busy(ws, spark, make_issue_tracking_config):
+def test_refresh_on_serverless_is_skipped_when_table_is_busy(
+    ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig
+) -> None:
     spark.sql.side_effect = PySparkException(message=BUSY_SPARK_MESSAGE)
 
     DQIssueHistory(ws, spark, make_issue_tracking_config(), environ=SERVERLESS_ENV).refresh()
@@ -264,14 +314,25 @@ def test_refresh_on_serverless_is_skipped_when_table_is_busy(ws, spark, make_iss
     spark.sql.assert_called_once_with(REFRESH_SYNC)
 
 
-def test_refresh_on_serverless_raises_other_spark_errors(ws, spark, make_issue_tracking_config):
-    spark.sql.side_effect = PySparkException(message="[PARSE_SYNTAX_ERROR] Syntax error.")
+@pytest.mark.parametrize(
+    "original",
+    [PySparkException(message=f"[PARSE_SYNTAX_ERROR] {REFRESH_SYNC}"), RuntimeError(REFRESH_SYNC)],
+)
+def test_refresh_on_serverless_raises_other_spark_errors(
+    ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig, original: Exception
+) -> None:
+    spark.sql.side_effect = original
 
-    with pytest.raises(PySparkException, match="PARSE_SYNTAX_ERROR"):
+    with pytest.raises(ComputationError, match="failed on Spark") as error:
         DQIssueHistory(ws, spark, make_issue_tracking_config(), environ=SERVERLESS_ENV).refresh()
 
+    assert str(error.value) == "Issue tracking statement failed on Spark."
+    assert error.value.__cause__ is original
 
-def test_create_on_warehouse_raises_when_table_is_busy(ws, spark, make_issue_tracking_config):
+
+def test_create_on_warehouse_raises_when_table_is_busy(
+    ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig
+) -> None:
     ws.statement_execution.execute_statement.return_value = statement_response(
         StatementState.FAILED, error_message=BUSY_WAREHOUSE_MESSAGE
     )
@@ -280,7 +341,9 @@ def test_create_on_warehouse_raises_when_table_is_busy(ws, spark, make_issue_tra
         DQIssueHistory(ws, spark, make_issue_tracking_config(warehouse_id=WAREHOUSE_ID)).create()
 
 
-def test_create_on_serverless_raises_when_table_is_busy(ws, spark, make_issue_tracking_config):
+def test_create_on_serverless_raises_when_table_is_busy(
+    ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig
+) -> None:
     spark.sql.side_effect = PySparkException(message=BUSY_SPARK_MESSAGE)
 
     with pytest.raises(IssueHistoryBusyError):
@@ -288,8 +351,8 @@ def test_create_on_serverless_raises_when_table_is_busy(ws, spark, make_issue_tr
 
 
 def test_warehouse_statement_that_never_finishes_requests_cancellation(
-    ws, spark, make_issue_tracking_config, monkeypatch
-):
+    ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(history, "STATEMENT_POLL_SECONDS", 0)
     monkeypatch.setattr(history, "STATEMENT_MAX_POLLS", 2)
     ws.statement_execution.execute_statement.return_value = statement_response(StatementState.PENDING)
@@ -303,7 +366,9 @@ def test_warehouse_statement_that_never_finishes_requests_cancellation(
     assert ws.statement_execution.get_statement.call_count == 2
 
 
-def test_timed_out_statement_reports_when_cancel_request_fails(ws, spark, make_issue_tracking_config, monkeypatch):
+def test_timed_out_statement_reports_when_cancel_request_fails(
+    ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(history, "STATEMENT_POLL_SECONDS", 0)
     monkeypatch.setattr(history, "STATEMENT_MAX_POLLS", 0)
     ws.statement_execution.execute_statement.return_value = statement_response(StatementState.RUNNING)
@@ -315,7 +380,9 @@ def test_timed_out_statement_reports_when_cancel_request_fails(ws, spark, make_i
     ws.statement_execution.cancel_execution.assert_called_once_with("stmt-1")
 
 
-def test_warehouse_statement_without_id_is_not_polled_or_cancelled(ws, spark, make_issue_tracking_config):
+def test_warehouse_statement_without_id_is_not_polled_or_cancelled(
+    ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig
+) -> None:
     ws.statement_execution.execute_statement.return_value = statement_response(
         StatementState.RUNNING, statement_id=None
     )
@@ -325,3 +392,98 @@ def test_warehouse_statement_without_id_is_not_polled_or_cancelled(ws, spark, ma
 
     ws.statement_execution.get_statement.assert_not_called()
     ws.statement_execution.cancel_execution.assert_not_called()
+
+
+@pytest.mark.parametrize("operation", ["create", "ensure"])
+@pytest.mark.parametrize("table_exists", [False, True])
+@pytest.mark.parametrize("invalid_field", ["keys", "mode", "format", "location"])
+def test_creation_revalidates_before_catalog_access(
+    ws: MagicMock,
+    spark: MagicMock,
+    make_issue_tracking_config: MakeConfig,
+    operation: str,
+    table_exists: bool,
+    invalid_field: str,
+) -> None:
+    config = make_issue_tracking_config(warehouse_id=WAREHOUSE_ID)
+    if invalid_field == "keys":
+        config.keys.clear()
+    elif invalid_field == "mode":
+        config.observations_config.mode = "overwrite"
+    elif invalid_field == "format":
+        config.observations_config.format = "parquet"
+    else:
+        config.observations_config.location = "not_a_three_part_name"
+    spark.catalog.tableExists.return_value = table_exists
+    issue_history = DQIssueHistory(ws, spark, config)
+
+    with pytest.raises(InvalidConfigError):
+        if operation == "create":
+            issue_history.create()
+        else:
+            issue_history.ensure_observations_table([StructField("order_id", StringType())], None)
+
+    spark.catalog.tableExists.assert_not_called()
+    spark.createDataFrame.assert_not_called()
+    spark.sql.assert_not_called()
+    ws.statement_execution.execute_statement.assert_not_called()
+
+
+def test_closed_warehouse_statement_succeeded(
+    ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig
+) -> None:
+    ws.statement_execution.execute_statement.return_value = statement_response(StatementState.CLOSED)
+
+    DQIssueHistory(ws, spark, make_issue_tracking_config(warehouse_id=WAREHOUSE_ID)).create()
+
+    ws.statement_execution.execute_statement.assert_called_once()
+    ws.statement_execution.get_statement.assert_not_called()
+    ws.statement_execution.cancel_execution.assert_not_called()
+
+
+@pytest.mark.parametrize("cancel_error", [None, DatabricksError, TimeoutError])
+def test_polling_failure_is_sanitized_and_requests_cancellation(
+    ws: MagicMock,
+    spark: MagicMock,
+    make_issue_tracking_config: MakeConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel_error: type[Exception] | None,
+) -> None:
+    monkeypatch.setattr(history, "STATEMENT_POLL_SECONDS", 0)
+    ws.statement_execution.execute_statement.return_value = statement_response(StatementState.PENDING)
+    original = DatabricksError(f"Polling failed for {REFRESH_ASYNC}")
+    ws.statement_execution.get_statement.side_effect = original
+    if cancel_error is not None:
+        ws.statement_execution.cancel_execution.side_effect = cancel_error("cancel refused")
+
+    with pytest.raises(ComputationError) as error:
+        DQIssueHistory(ws, spark, make_issue_tracking_config(warehouse_id=WAREHOUSE_ID)).refresh()
+
+    outcome = "the cancel request failed" if cancel_error is not None else "cancellation was requested"
+    assert str(error.value) == f"Issue tracking statement could not be polled; {outcome}."
+    assert error.value.__cause__ is original
+    ws.statement_execution.get_statement.assert_called_once_with("stmt-1")
+    ws.statement_execution.cancel_execution.assert_called_once_with("stmt-1")
+
+
+def test_empty_environment_uses_spark(ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig) -> None:
+    DQIssueHistory(ws, spark, make_issue_tracking_config(), environ={}).refresh()
+
+    spark.sql.assert_called_once_with(REFRESH_SYNC)
+    ws.statement_execution.execute_statement.assert_not_called()
+
+
+def test_failed_warehouse_statement_without_error_reports_none(
+    ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig
+) -> None:
+    ws.statement_execution.execute_statement.return_value = statement_response(StatementState.FAILED)
+
+    with pytest.raises(ComputationError) as error:
+        DQIssueHistory(ws, spark, make_issue_tracking_config(warehouse_id=WAREHOUSE_ID)).refresh()
+
+    assert str(error.value) == "Issue tracking statement ended in state FAILED (error code: NONE)."
+
+
+def test_busy_error_reexports_preserve_identity() -> None:
+    assert IssueHistoryBusyError is CanonicalBusyError
+    assert ExportedBusyError is CanonicalBusyError

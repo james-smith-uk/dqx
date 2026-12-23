@@ -38,6 +38,10 @@ class ComputationError(DQXError):
     """Raised when an internal computation fails (e.g. aggregation returned no result, empty data)."""
 
 
+class IssueHistoryBusyError(ComputationError):
+    """Raised when the issue history table is already being refreshed, so the statement did not run."""
+
+
 class ModelLoadError(DQXError):
     """Raised when a model cannot be loaded (e.g. version mismatch, corrupted artifact)."""
 

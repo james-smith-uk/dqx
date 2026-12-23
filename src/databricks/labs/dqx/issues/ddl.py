@@ -29,7 +29,7 @@ def build_history_ddl(config: IssueTrackingConfig) -> str:
     amount, unit = config.refresh_interval.split(" ", 1)
     # SEQUENCE BY is always a struct, even without sequence_by, so that __START_AT and __END_AT are always
     # STRUCT<run_time, ...>. The open-issue lookup and the episode view rely on that shape.
-    sequence_fields = [RUN_TIME_COLUMN]
+    sequence_fields = [quote_column_name(RUN_TIME_COLUMN)]
     if config.sequence_by is not None:
         sequence_fields.append(quote_column_name(config.sequence_by))
     sequence = f"struct({', '.join(sequence_fields)})"
@@ -43,12 +43,12 @@ def build_history_ddl(config: IssueTrackingConfig) -> str:
         f"  KEYS ({keys})",
     ]
     if has_deletes:
-        lines.append(f"  APPLY AS DELETE WHEN {IS_DELETE_COLUMN}")
+        lines.append(f"  APPLY AS DELETE WHEN {quote_column_name(IS_DELETE_COLUMN)}")
     lines.append(f"  SEQUENCE BY {sequence}")
     if has_deletes:
-        lines.append(f"  COLUMNS * EXCEPT ({IS_DELETE_COLUMN})")
-    lines.append(f"  TRACK HISTORY ON ({FAILED_FINGERPRINTS_COLUMN})")
+        lines.append(f"  COLUMNS * EXCEPT ({quote_column_name(IS_DELETE_COLUMN)})")
     lines.append("  STORED AS SCD TYPE 2")
+    lines.append(f"  TRACK HISTORY ON ({quote_column_name(FAILED_FINGERPRINTS_COLUMN)})")
     return "\n".join(lines)
 
 

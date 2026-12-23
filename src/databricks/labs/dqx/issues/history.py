@@ -5,16 +5,14 @@ import os
 import time
 from collections.abc import Mapping
 
-from pyspark.errors import PySparkException
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql.types import StructField
 
 from databricks.sdk import WorkspaceClient
-from databricks.sdk.errors import DatabricksError
 from databricks.sdk.service.sql import ExecuteStatementRequestOnWaitTimeout, StatementResponse, StatementState
 
 from databricks.labs.dqx.config import IssueTrackingConfig
-from databricks.labs.dqx.errors import ComputationError, InvalidConfigError, MissingResourceError
+from databricks.labs.dqx.errors import ComputationError, InvalidConfigError, IssueHistoryBusyError, MissingResourceError
 from databricks.labs.dqx.io import save_dataframe_as_table
 from databricks.labs.dqx.issues import open_issues
 from databricks.labs.dqx.issues.ddl import build_history_ddl, build_refresh_sql
@@ -33,10 +31,6 @@ _TERMINAL_STATES = frozenset(
 )
 # Messages returned by a SQL warehouse or spark.sql when the streaming table is already being refreshed.
 _BUSY_MESSAGE_MARKERS = ("A refresh is already running in the background", "ACTIVE_UPDATE_EXISTS_FOR_PIPELINE")
-
-
-class IssueHistoryBusyError(ComputationError):
-    """Raised when the issue history table is already being refreshed, so the statement did not run."""
 
 
 def is_busy_message(message: str) -> bool:
@@ -74,8 +68,8 @@ class DQIssueHistory:
     Statements run through the SQL Statement Execution API when *config.warehouse_id* is set, and through
     *spark.sql* on serverless compute otherwise. Classic compute cannot create standalone streaming tables.
 
-    A refresh that finds the table already being refreshed is logged and skipped, because the running refresh
-    picks up the new observations. A create that finds the table busy raises *IssueHistoryBusyError*, so the
+    A refresh that finds the table already being refreshed is logged and skipped. New observations may be picked
+    up by the next refresh. A create that finds the table busy raises *IssueHistoryBusyError*, so the
     caller can retry once the running refresh has finished.
 
     The classic-compute check reads only the local process environment. A Spark Connect client (for example
@@ -96,7 +90,7 @@ class DQIssueHistory:
         config: IssueTrackingConfig,
         *,
         environ: Mapping[str, str] | None = None,
-    ):
+    ) -> None:
         self.ws = workspace_client
         self.spark = spark
         self.config = config
@@ -132,15 +126,21 @@ class DQIssueHistory:
         The observations table must exist first, so that the history table has a source to read from.
 
         Raises:
+            InvalidConfigError: If the configuration is invalid, the observations output is not append-mode Delta,
+                or the execution environment is unsupported.
             MissingResourceError: If the observations table does not exist yet. Call *ensure_observations_table*
                 first.
             IssueHistoryBusyError: If the table is already being refreshed. The definition is not changed, and the
                 call can be retried once the running refresh has finished.
         """
+        self.config.validate()
+        if self.config.observations_config.format.lower() != "delta":
+            raise InvalidConfigError("Issue tracking observations output must use append-mode Delta.")
+        self.validate_execution_environment()
         location = self.config.observations_config.location
         if not table_exists(self.spark, location):
             raise MissingResourceError(
-                f"Issue tracking observations table {location} does not exist. "
+                "Issue tracking observations table does not exist. "
                 "Call ensure_observations_table before creating the history table."
             )
         self._execute(build_history_ddl(self.config))
@@ -150,12 +150,15 @@ class DQIssueHistory:
         """
         Refreshes the history table (*ASYNC* on a SQL warehouse, synchronous through *spark.sql*).
 
-        A refresh that finds the table already being refreshed is logged and skipped, not raised.
+        A refresh that finds the table already being refreshed is logged and skipped, not raised. New observations
+        may be picked up by the next refresh.
         """
         try:
             self._execute(build_refresh_sql(self.config, run_async=self.config.warehouse_id is not None))
         except IssueHistoryBusyError:
-            logger.warning("Issue history table is already being refreshed; the running refresh will apply the change.")
+            logger.warning(
+                "Issue history table is already being refreshed; new rows may be picked up by the next refresh."
+            )
 
     def history_exists(self) -> bool:
         """Returns whether the history table exists."""
@@ -171,7 +174,13 @@ class DQIssueHistory:
         Args:
             key_fields: Fields of the key columns, as in the checked data.
             sequence_field: Field of the *sequence_by* column, if configured.
+
+        Raises:
+            InvalidConfigError: If the configuration is invalid or the observations output is not append-mode Delta.
         """
+        self.config.validate()
+        if self.config.observations_config.format.lower() != "delta":
+            raise InvalidConfigError("Issue tracking observations output must use append-mode Delta.")
         location = self.config.observations_config.location
         if table_exists(self.spark, location):
             return
@@ -201,16 +210,16 @@ class DQIssueHistory:
 
         Raises:
             InvalidConfigError: If the environment is a classic cluster.
-            ComputationError: If the table is already being refreshed.
-            PySparkException: For any other error raised by *spark.sql*.
+            IssueHistoryBusyError: If the table is already being refreshed.
+            ComputationError: For any other error raised by *spark.sql*, without statement text.
         """
         self.validate_execution_environment()
         try:
             self.spark.sql(statement)
-        except PySparkException as error:
+        except Exception as error:
             if is_busy_message(str(error)):
                 raise IssueHistoryBusyError("Issue history table is already being refreshed.") from error
-            raise
+            raise ComputationError("Issue tracking statement failed on Spark.") from error
 
     def _execute_on_warehouse(self, statement: str, warehouse_id: str) -> None:
         """
@@ -241,7 +250,12 @@ class DQIssueHistory:
                 raise ComputationError(f"Issue tracking statement did not finish in time; {outcome}.")
             time.sleep(STATEMENT_POLL_SECONDS)
             polls += 1
-            response = self.ws.statement_execution.get_statement(statement_id)
+            try:
+                response = self.ws.statement_execution.get_statement(statement_id)
+            except Exception as error:
+                cancel_requested = self._cancel_best_effort(statement_id)
+                outcome = "cancellation was requested" if cancel_requested else "the cancel request failed"
+                raise ComputationError(f"Issue tracking statement could not be polled; {outcome}.") from error
         self._raise_on_failure(response)
 
     def _cancel_best_effort(self, statement_id: str) -> bool:
@@ -253,7 +267,7 @@ class DQIssueHistory:
         """
         try:
             self.ws.statement_execution.cancel_execution(statement_id)
-        except DatabricksError as error:
+        except Exception as error:
             logger.warning(
                 f"Could not request cancellation of issue tracking statement {statement_id}: {type(error).__name__}."
             )
@@ -275,7 +289,8 @@ class DQIssueHistory:
             ComputationError: For any other failure, with a message that carries no statement text.
         """
         status = response.status
-        if status is not None and status.state == StatementState.SUCCEEDED:
+        # CLOSED means execution succeeded and the result is no longer available.
+        if status is not None and status.state in {StatementState.SUCCEEDED, StatementState.CLOSED}:
             return
         error = status.error if status is not None else None
         if error is not None and error.message is not None and is_busy_message(error.message):
