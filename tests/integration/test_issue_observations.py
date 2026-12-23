@@ -18,7 +18,7 @@ from databricks.sdk.service.catalog import SchemaInfo
 
 from databricks.labs.dqx.check_funcs import is_in_range, is_not_null, is_unique
 from databricks.labs.dqx.config import ExtraParams, IssueTrackingConfig, OutputConfig
-from databricks.labs.dqx.engine import DQEngine
+from databricks.labs.dqx.engine import DQEngine, DQEngineCore
 from databricks.labs.dqx.errors import InvalidParameterError
 from databricks.labs.dqx.issues.observations import build_issue_observations
 from databricks.labs.dqx.issues.open_issues import read_open_issues
@@ -139,6 +139,19 @@ def _check(engine: DQEngine, spark: SparkSession, rows: list[InputRow], checks: 
     result = engine.apply_checks(spark.createDataFrame(rows, INPUT_SCHEMA), checks)
     # The engine returns the checked DataFrame and its observation when it has an observer, otherwise the DataFrame.
     return result[0] if isinstance(result, tuple) else result
+
+
+def _check_reporting_skipped(
+    ws: WorkspaceClient,
+    spark: SparkSession,
+    rows: list[InputRow],
+    checks: list[DQRule],
+    extra_params: ExtraParams | None = None,
+) -> tuple[DataFrame, frozenset[str]]:
+    """Applies the checks and returns the checked DataFrame with the fingerprints of the checks the engine skipped."""
+    engine = DQEngineCore(workspace_client=ws, spark=spark, extra_params=extra_params)
+    unobserved = engine.apply_checks_unobserved(spark.createDataFrame(rows, INPUT_SCHEMA), checks)
+    return unobserved.df, frozenset(unobserved.skipped_checks or ())
 
 
 def _open_issues(spark: SparkSession, rows: Sequence[tuple[int, Sequence[str | None]]]) -> DataFrame:
@@ -385,9 +398,10 @@ def test_row_outside_filter_carries_previous_state_forward(ws: WorkspaceClient, 
 
 def test_engine_skipped_check_carries_previous_state_forward(ws: WorkspaceClient, spark: SparkSession) -> None:
     """
-    A check the engine skips (its column is missing) keeps its last known state, without being reported by the caller.
+    A check the engine skips (its column is missing) keeps its last known state, from its skip marker alone.
 
-    The engine marks the check's result as skipped on every row; that marker must not look like a pass.
+    The engine marks the check's result as skipped on every row; that marker must not look like a pass, even if the
+    caller does not report the check as skipped. The check has no filter, so the marker is enough.
     """
     checks = [NAME_NOT_NULL, MISSING_COLUMN_CHECK]
     checked_df = _check(
@@ -402,103 +416,81 @@ def test_engine_skipped_check_carries_previous_state_forward(ws: WorkspaceClient
 
 
 @pytest.mark.parametrize("suppress_skipped", [False, True])
-def test_engine_skipped_check_with_unresolvable_filter_does_not_break_the_run(
-    ws: WorkspaceClient, spark: SparkSession, suppress_skipped: bool
-) -> None:
-    """
-    The filter of a skipped check is not compiled, so a filter over a missing column cannot fail the run.
-
-    The check keeps its last known state, also when the engine suppresses skipped results and the caller does not
-    report the check as skipped.
-    """
-    checks = [NAME_NOT_NULL, MISSING_FILTER_COLUMN_CHECK]
-    engine = _engine(ws, spark, ExtraParams(suppress_skipped=suppress_skipped))
-    checked_df = _check(engine, spark, [_row(1, "alice", 10), _row(2, None, 10)], checks)
-    open_issues = _open_issues(spark, [(1, _fps(MISSING_FILTER_COLUMN_CHECK))])
-
-    observations = _observe(checked_df, _config(), checks, open_issues)
-
-    assert _rows(observations) == [_observation(2, _fps(NAME_NOT_NULL))]
-
-
-@pytest.mark.parametrize("suppress_skipped", [False, True])
 @pytest.mark.parametrize(
     "skipped_check",
-    [NON_BOOLEAN_FILTER_CHECK, UNSAFE_FILTER_CHECK],
-    ids=["non_boolean_filter", "unsafe_filter"],
+    [MISSING_FILTER_COLUMN_CHECK, NON_BOOLEAN_FILTER_CHECK, UNSAFE_FILTER_CHECK],
+    ids=["unresolvable_filter", "non_boolean_filter", "unsafe_filter"],
 )
 def test_engine_skipped_check_with_invalid_filter_is_carried_without_compiling_it(
     ws: WorkspaceClient, spark: SparkSession, skipped_check: DQRule, suppress_skipped: bool
 ) -> None:
     """
-    A check the engine skips, whose filter is not a safe Boolean predicate, keeps its last known state.
+    A check the engine reports as skipped keeps its last known state, and its filter is never compiled.
 
-    The filter is never compiled: a non-Boolean filter would fail the analysis of the observations, and an unsafe
-    one would be rejected. No fingerprints are passed by hand; the decision is taken from the applied checks.
+    Compiling the filter would fail the run: it refers to a missing column, is not a Boolean predicate, or is unsafe.
+    The skipped checks are the ones the engine reports, also when it suppresses skipped results.
     """
     checks = [NAME_NOT_NULL, skipped_check]
-    engine = _engine(ws, spark, ExtraParams(suppress_skipped=suppress_skipped))
-    checked_df = _check(engine, spark, [_row(1, "alice", 10), _row(2, None, 10)], checks)
+    checked_df, skipped = _check_reporting_skipped(
+        ws, spark, [_row(1, "alice", 10), _row(2, None, 10)], checks, ExtraParams(suppress_skipped=suppress_skipped)
+    )
     open_issues = _open_issues(spark, [(1, _fps(skipped_check))])
 
-    observations = _observe(checked_df, _config(), checks, open_issues)
+    observations = _observe(checked_df, _config(), checks, open_issues, skipped=skipped)
 
+    assert skipped == frozenset(_fps(skipped_check))
     assert _rows(observations) == [_observation(2, _fps(NAME_NOT_NULL))]
 
 
 @pytest.mark.usefixtures("ansi_mode")
-def test_engine_skipped_check_filter_is_not_evaluated_on_skipped_rows(ws: WorkspaceClient, spark: SparkSession) -> None:
+@pytest.mark.parametrize("suppress_skipped", [False, True])
+def test_engine_skipped_check_with_raising_filter_is_not_evaluated(
+    ws: WorkspaceClient, spark: SparkSession, suppress_skipped: bool
+) -> None:
     """
-    The filter of a check the engine skipped is not evaluated.
+    The filter of a check the engine reports as skipped is not evaluated.
 
     The filter divides by zero, which raises under ANSI mode (enabled here) if it is evaluated; the check is carried
-    instead.
+    instead, also when the engine suppresses skipped results and leaves no skip marker.
     """
     checks = [NAME_NOT_NULL, RAISING_FILTER_CHECK]
-    checked_df = _check(_engine(ws, spark), spark, [_row(1, "alice", 10), _row(2, None, 10)], checks)
+    checked_df, skipped = _check_reporting_skipped(
+        ws, spark, [_row(1, "alice", 10), _row(2, None, 10)], checks, ExtraParams(suppress_skipped=suppress_skipped)
+    )
     open_issues = _open_issues(spark, [(1, _fps(RAISING_FILTER_CHECK))])
 
-    observations = _observe(checked_df, _config(), checks, open_issues)
+    observations = _observe(checked_df, _config(), checks, open_issues, skipped=skipped)
 
     assert _rows(observations) == [_observation(2, _fps(NAME_NOT_NULL))]
 
 
-@pytest.mark.usefixtures("ansi_mode")
-def test_suppressed_skipped_check_reported_by_the_caller_is_not_evaluated(
-    ws: WorkspaceClient, spark: SparkSession
-) -> None:
-    """With skipped results suppressed, a check the caller reports as skipped is carried and its filter not evaluated."""
-    checks = [NAME_NOT_NULL, RAISING_FILTER_CHECK]
-    engine = _engine(ws, spark, ExtraParams(suppress_skipped=True))
-    checked_df = _check(engine, spark, [_row(1, "alice", 10), _row(2, None, 10)], checks)
-    open_issues = _open_issues(spark, [(1, _fps(RAISING_FILTER_CHECK))])
-
-    observations = _observe(checked_df, _config(), checks, open_issues, skipped=frozenset(_fps(RAISING_FILTER_CHECK)))
-
-    assert _rows(observations) == [_observation(2, _fps(NAME_NOT_NULL))]
-
-
+@pytest.mark.parametrize("suppress_skipped", [False, True])
+@pytest.mark.parametrize("column", ["no_such_column", "_errors"])
 def test_engine_skipped_check_with_python_udf_filter_is_not_evaluated(
-    ws: WorkspaceClient, spark: SparkSession, raising_filter_udf: str
+    ws: WorkspaceClient, spark: SparkSession, raising_filter_udf: str, column: str, suppress_skipped: bool
 ) -> None:
     """
-    The filter of a check the engine skipped is not evaluated, even when it calls a Python UDF.
+    The filter of a check the engine reports as skipped is not evaluated, even when it calls a Python UDF.
 
     Spark evaluates Python UDFs outside conditional expressions, so the filter must not be in the plan at all. The
-    UDF raises whenever it runs.
+    UDF raises whenever it runs. The *_errors* variant names a column the input lacks but the checked DataFrame has,
+    so validating the check again against the checked DataFrame would wrongly find it runnable.
     """
     raising_udf_check = DQRowRule(
         name="raising_udf_filter_check",
         check_func=is_not_null,
-        column="no_such_column",
+        column=column,
         filter=f"{raising_filter_udf}(amount)",
     )
     checks = [NAME_NOT_NULL, raising_udf_check]
-    checked_df = _check(_engine(ws, spark), spark, [_row(1, "alice", 10), _row(2, None, 10)], checks)
+    checked_df, skipped = _check_reporting_skipped(
+        ws, spark, [_row(1, "alice", 10), _row(2, None, 10)], checks, ExtraParams(suppress_skipped=suppress_skipped)
+    )
     open_issues = _open_issues(spark, [(1, _fps(raising_udf_check))])
 
-    observations = _observe(checked_df, _config(), checks, open_issues)
+    observations = _observe(checked_df, _config(), checks, open_issues, skipped=skipped)
 
+    assert skipped == frozenset(_fps(raising_udf_check))
     assert _rows(observations) == [_observation(2, _fps(NAME_NOT_NULL))]
 
 

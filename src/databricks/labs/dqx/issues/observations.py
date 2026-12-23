@@ -1,5 +1,6 @@
 """Pure functions that build change-only issue observations from a checked DataFrame (spec section 5.1)."""
 
+from collections.abc import Set
 from datetime import datetime
 from functools import reduce
 
@@ -16,7 +17,6 @@ from databricks.labs.dqx.schema.issue_tracking_schema import (
     RUN_ID_COLUMN,
     RUN_TIME_COLUMN,
 )
-from databricks.labs.dqx.manager import DQRuleManager, build_known_input_schema
 from databricks.labs.dqx.sql_utils import quote_column_name
 from databricks.labs.dqx.utils import safe_filter_expr
 
@@ -41,7 +41,7 @@ def build_issue_observations(
     open_issues_df: DataFrame | None,
     run_id: str,
     run_time: datetime,
-    skipped_fingerprints: frozenset[str] = frozenset(),
+    skipped_fingerprints: Set[str],
     errors_column: str = DefaultColumnNames.ERRORS.value,
     warnings_column: str = DefaultColumnNames.WARNINGS.value,
 ) -> DataFrame:
@@ -53,19 +53,14 @@ def build_issue_observations(
     checks that were skipped in this run or whose *filter* excludes the row (those carry their previous state
     forward). Deletes are produced only for keys with open issues.
 
-    A check counts as skipped when it is in *skipped_fingerprints*, or when the engine skips it. The engine's decision
-    is taken with the engine's own validation (*DQRuleManager.is_skipped*) over *checked_df*: a check skips when a
-    column, its filter, its custom message or its SQL expression does not resolve, or its filter is unsafe. The
-    filter of a skipped check is left out of the query entirely, so it is never compiled or evaluated, including a
-    filter that calls a Python UDF. The other filters are compiled in the same Boolean context as in the engine, so a
-    filter the engine accepts (e.g. a string coerced to Boolean) includes and excludes the same rows. Skip markers in
-    the result columns also carry their checks forward, as a safeguard.
-
-    Taking the decision costs the schema analyses of the engine's validation for the row-level checks: usually one
-    to read the schema and one that resolves all filters and other SQL expressions together, plus one per check
-    column that is an expression rather than a plain column name. If the expressions do not all resolve together,
-    each one is resolved on its own. Filters that refer to columns the checked DataFrame no longer has (e.g. a column
-    added by a dataset-level check and dropped afterwards) count as skipped here even if the engine evaluated them.
+    Which checks were skipped is the engine's decision, passed in *skipped_fingerprints* (the *skipped_checks* the
+    engine reports with the checked DataFrame, e.g. from *DQEngineCore.apply_checks_unobserved*). It is not
+    re-derived here: the engine validates each check against its input, and the checked DataFrame has other columns
+    (e.g. the result columns), so validating again could disagree. The filter of a check in *skipped_fingerprints* is
+    left out of the query entirely, so it is never compiled or evaluated, including a filter that calls a Python
+    UDF. The other filters are compiled in the same Boolean context as in the engine (*filter AND condition*), so a
+    filter the engine accepts (e.g. a string coerced to Boolean) includes and excludes the same rows. Skip markers
+    in the result columns also carry their checks forward, as a safeguard, but do not keep a filter out of the query.
 
     With *sequence_by*, records of one key with the same sequence value cannot be ordered, so they are collapsed
     the same way as all records of a key without *sequence_by* (see below).
@@ -84,8 +79,8 @@ def build_issue_observations(
             and *failed_fingerprints*. None when nothing is open yet.
         run_id: Run identifier, the same as in the summary metrics table.
         run_time: Run timestamp used for every observation of this run.
-        skipped_fingerprints: Rule fingerprints of checks skipped in this run, in addition to those the engine
-            skips (see above). Their filters are never compiled.
+        skipped_fingerprints: Rule fingerprints of the checks the engine skipped in this run (see above), empty
+            when none was skipped. Their filters are never compiled.
         errors_column: Name of the errors result column.
         warnings_column: Name of the warnings result column.
 
@@ -104,7 +99,6 @@ def build_issue_observations(
     row_checks = [check for check in checks if isinstance(check, DQRowRule)]
     tracked = frozenset(check.rule_fingerprint for check in row_checks)
     tracked_skipped = frozenset(fingerprint for fingerprint in skipped_fingerprints if fingerprint in tracked)
-    tracked_skipped |= _skipped_by_engine(checked_df, row_checks)
     filtered_checks = [
         (check.rule_fingerprint, check.effective_filter)
         for check in row_checks
@@ -208,32 +202,6 @@ def _result_fingerprints_of(results: Column, tracked: frozenset[str], skipped: b
     fingerprints = F.transform(matching, lambda item: item["rule_fingerprint"])
     tracked_only = F.filter(fingerprints, lambda fingerprint: F.array_contains(tracked_array, fingerprint))
     return F.coalesce(tracked_only, _empty_fingerprints())
-
-
-def _skipped_by_engine(checked_df: DataFrame, row_checks: list[DQRowRule]) -> frozenset[str]:
-    """Fingerprints of the row-level checks the engine skips, decided with the engine's own validation.
-
-    The schema facts of *checked_df* are gathered once, as the engine does, so plain column names and expressions that
-    resolve together need no further schema analysis.
-    """
-    if not row_checks:
-        return frozenset()
-    known_input = build_known_input_schema(checked_df, list(row_checks))
-    spark = checked_df.sparkSession
-    return frozenset(
-        check.rule_fingerprint
-        for check in row_checks
-        if DQRuleManager(
-            check=check,
-            df=checked_df,
-            spark=spark,
-            engine_user_metadata={},
-            run_time_overwrite=None,
-            run_id="",
-            input_df=checked_df,
-            known_input=known_input,
-        ).is_skipped
-    )
 
 
 def _carry_fingerprints(

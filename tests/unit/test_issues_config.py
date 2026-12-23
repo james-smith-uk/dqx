@@ -178,7 +178,9 @@ def test_build_issue_observations_revalidates_config(make_issue_tracking_config:
     checked_df = create_autospec(DataFrame)
 
     with pytest.raises(InvalidConfigError, match="at least one key"):
-        build_issue_observations(checked_df, config, [], None, run_id="run-1", run_time=datetime(2025, 1, 1))
+        build_issue_observations(
+            checked_df, config, [], None, run_id="run-1", run_time=datetime(2025, 1, 1), skipped_fingerprints=set()
+        )
 
 
 def test_read_open_issues_revalidates_config(make_issue_tracking_config: MakeConfig) -> None:
@@ -209,4 +211,6 @@ def test_build_issue_observations_rejects_unsafe_apply_as_deletes_set_after_cons
     checked_df = create_autospec(DataFrame)
 
     with pytest.raises(UnsafeSqlQueryError):
-        build_issue_observations(checked_df, config, [], None, run_id="run-1", run_time=datetime(2025, 1, 1))
+        build_issue_observations(
+            checked_df, config, [], None, run_id="run-1", run_time=datetime(2025, 1, 1), skipped_fingerprints=set()
+        )
