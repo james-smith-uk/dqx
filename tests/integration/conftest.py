@@ -9,6 +9,7 @@ from unittest.mock import patch
 from pyspark.sql import DataFrame, SparkSession, functions as F
 from pyspark.sql.types import (
     ArrayType,
+    BooleanType,
     IntegerType,
     StringType,
     StructField,
@@ -914,3 +915,25 @@ def missing_table_name(make_schema: Callable[..., SchemaInfo]) -> str:
     """Three-part name of a table that does not exist, in a schema that does."""
     schema = make_schema(catalog_name=TEST_CATALOG)
     return f"{TEST_CATALOG}.{schema.name}.missing_issue_table"
+
+
+@pytest.fixture
+def ansi_mode(spark: SparkSession) -> Generator[None, None, None]:
+    """Enables ANSI mode for the test and restores the previous setting afterwards."""
+    original = spark.conf.get("spark.sql.ansi.enabled", "false") or "false"
+    spark.conf.set("spark.sql.ansi.enabled", "true")
+    yield
+    spark.conf.set("spark.sql.ansi.enabled", original)
+
+
+@pytest.fixture
+def raising_filter_udf(spark: SparkSession, make_random: Callable[[int], str]) -> str:
+    """Registers a Boolean Python UDF that raises whenever it is evaluated, and returns its SQL name."""
+
+    # Defined locally so that it is pickled by value: the server cannot import the tests package.
+    def raise_when_evaluated(value: object) -> bool:
+        raise ValueError(f"filter evaluated for {value!r}")
+
+    name = f"dqx_raising_filter_{make_random(8).lower()}"
+    spark.udf.register(name, raise_when_evaluated, BooleanType())
+    return name

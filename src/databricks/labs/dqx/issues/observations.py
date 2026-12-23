@@ -4,9 +4,7 @@ from datetime import datetime
 from functools import reduce
 
 import pyspark.sql.functions as F
-from pyspark.errors import AnalysisException
 from pyspark.sql import Column, DataFrame
-from pyspark.sql.types import BooleanType, DataType, NullType, StructType
 
 from databricks.labs.dqx.config import IssueTrackingConfig
 from databricks.labs.dqx.errors import InvalidParameterError
@@ -18,7 +16,8 @@ from databricks.labs.dqx.schema.issue_tracking_schema import (
     RUN_ID_COLUMN,
     RUN_TIME_COLUMN,
 )
-from databricks.labs.dqx.sql_utils import is_sql_query_safe, quote_column_name
+from databricks.labs.dqx.manager import DQRuleManager, build_known_input_schema
+from databricks.labs.dqx.sql_utils import quote_column_name
 from databricks.labs.dqx.utils import safe_filter_expr
 
 _STRING_ARRAY_TYPE = "array<string>"
@@ -54,16 +53,19 @@ def build_issue_observations(
     checks that were skipped in this run or whose *filter* excludes the row (those carry their previous state
     forward). Deletes are produced only for keys with open issues.
 
-    A check counts as skipped when it is in *skipped_fingerprints*, when the engine marked its result as skipped
-    in the row's result columns, or when its *filter* is unsafe or does not analyse as a Boolean predicate over
-    *checked_df*. A filter is compiled only if it is safe and analyses as a Boolean predicate, and it is never
-    evaluated for a row whose results carry the engine's skip marker for that check. So the filter of a skipped
-    check cannot fail the analysis of the observations, and cannot raise at run time on a row the engine skipped.
-    When the engine suppresses skipped results (no markers), pass the skipped checks in *skipped_fingerprints* so
-    their filters are not compiled at all.
+    A check counts as skipped when it is in *skipped_fingerprints*, or when the engine skips it. The engine's decision
+    is taken with the engine's own validation (*DQRuleManager.is_skipped*) over *checked_df*: a check skips when a
+    column, its filter, its custom message or its SQL expression does not resolve, or its filter is unsafe. The
+    filter of a skipped check is left out of the query entirely, so it is never compiled or evaluated, including a
+    filter that calls a Python UDF. The other filters are compiled in the same Boolean context as in the engine, so a
+    filter the engine accepts (e.g. a string coerced to Boolean) includes and excludes the same rows. Skip markers in
+    the result columns also carry their checks forward, as a safeguard.
 
-    Checking the filters costs one schema analysis (an RPC on Spark Connect) when a check has a filter, and one
-    more per safe filter when they do not all analyse together.
+    Taking the decision costs the schema analyses of the engine's validation for the row-level checks: usually one
+    to read the schema and one that resolves all filters and other SQL expressions together, plus one per check
+    column that is an expression rather than a plain column name. If the expressions do not all resolve together,
+    each one is resolved on its own. Filters that refer to columns the checked DataFrame no longer has (e.g. a column
+    added by a dataset-level check and dropped afterwards) count as skipped here even if the engine evaluated them.
 
     With *sequence_by*, records of one key with the same sequence value cannot be ordered, so they are collapsed
     the same way as all records of a key without *sequence_by* (see below).
@@ -83,8 +85,7 @@ def build_issue_observations(
         run_id: Run identifier, the same as in the summary metrics table.
         run_time: Run timestamp used for every observation of this run.
         skipped_fingerprints: Rule fingerprints of checks skipped in this run, in addition to those the engine
-            marked as skipped in the result columns. Their filters are never compiled. Needed when the engine
-            suppresses skipped results.
+            skips (see above). Their filters are never compiled.
         errors_column: Name of the errors result column.
         warnings_column: Name of the warnings result column.
 
@@ -102,16 +103,12 @@ def build_issue_observations(
 
     row_checks = [check for check in checks if isinstance(check, DQRowRule)]
     tracked = frozenset(check.rule_fingerprint for check in row_checks)
-    candidate_filters = [
+    tracked_skipped = frozenset(fingerprint for fingerprint in skipped_fingerprints if fingerprint in tracked)
+    tracked_skipped |= _skipped_by_engine(checked_df, row_checks)
+    filtered_checks = [
         (check.rule_fingerprint, check.effective_filter)
         for check in row_checks
-        if check.effective_filter and check.rule_fingerprint not in skipped_fingerprints
-    ]
-    invalid = _invalid_filters(checked_df, candidate_filters)
-    tracked_skipped = frozenset(fingerprint for fingerprint in skipped_fingerprints if fingerprint in tracked)
-    tracked_skipped |= invalid
-    filtered_checks = [
-        (fingerprint, filter_expr) for fingerprint, filter_expr in candidate_filters if fingerprint not in invalid
+        if check.effective_filter and check.rule_fingerprint not in tracked_skipped
     ]
 
     keys_not_null = reduce(
@@ -213,47 +210,30 @@ def _result_fingerprints_of(results: Column, tracked: frozenset[str], skipped: b
     return F.coalesce(tracked_only, _empty_fingerprints())
 
 
-def _invalid_filters(df: DataFrame, filtered_checks: list[tuple[str, str]]) -> frozenset[str]:
-    """Fingerprints of the checks whose filter is unsafe, or does not analyse as a Boolean predicate over *df*.
+def _skipped_by_engine(checked_df: DataFrame, row_checks: list[DQRowRule]) -> frozenset[str]:
+    """Fingerprints of the row-level checks the engine skips, decided with the engine's own validation.
 
-    The engine skips a check with an unsafe or unresolvable filter, and compiling a filter that is not a Boolean
-    predicate would fail the analysis of the observations. The safe filters are analysed together first, so the
-    common case costs one schema analysis (an RPC on Spark Connect). If that fails, each safe filter is analysed
-    on its own, one more analysis per safe filter.
+    The schema facts of *checked_df* are gathered once, as the engine does, so plain column names and expressions that
+    resolve together need no further schema analysis.
     """
-    unsafe = frozenset(
-        fingerprint for fingerprint, filter_expr in filtered_checks if not is_sql_query_safe(filter_expr)
+    if not row_checks:
+        return frozenset()
+    known_input = build_known_input_schema(checked_df, list(row_checks))
+    spark = checked_df.sparkSession
+    return frozenset(
+        check.rule_fingerprint
+        for check in row_checks
+        if DQRuleManager(
+            check=check,
+            df=checked_df,
+            spark=spark,
+            engine_user_metadata={},
+            run_time_overwrite=None,
+            run_id="",
+            input_df=checked_df,
+            known_input=known_input,
+        ).is_skipped
     )
-    safe = [(fingerprint, filter_expr) for fingerprint, filter_expr in filtered_checks if fingerprint not in unsafe]
-    if not safe:
-        return unsafe
-    types = _analysed_types(df, [filter_expr for _, filter_expr in safe])
-    if types is None:
-        per_filter = [_analysed_types(df, [filter_expr]) for _, filter_expr in safe]
-        types = [None if analysed is None else analysed[0] for analysed in per_filter]
-    return unsafe | frozenset(
-        fingerprint
-        for (fingerprint, _), data_type in zip(safe, types)
-        if not isinstance(data_type, (BooleanType, NullType))
-    )
-
-
-def _analysed_types(df: DataFrame, expressions: list[str]) -> list[DataType | None] | None:
-    """Returns the data types of *expressions* analysed over *df*, or None if they do not all analyse.
-
-    No Spark action is run. The expressions are wrapped in one struct so that one cannot resolve against the alias
-    of another.
-    """
-    try:
-        schema = df.select(
-            F.struct(*[F.expr(expression).alias(f"_{index}") for index, expression in enumerate(expressions)])
-        ).schema
-    except AnalysisException:
-        return None
-    analysed = schema.fields[0].dataType
-    if not isinstance(analysed, StructType):
-        return None
-    return [field.dataType for field in analysed.fields]
 
 
 def _carry_fingerprints(
@@ -261,13 +241,14 @@ def _carry_fingerprints(
 ) -> Column:
     """Fingerprints whose previous state is carried forward for a row: skipped checks and filtered-out checks.
 
-    A filter is evaluated only when the row's results do not carry the engine's skip marker for its check, so the
-    filter of a check the engine skipped is never evaluated, e.g. cannot raise an ANSI error.
+    Each filter is used as a Boolean predicate, as the engine uses it (*filter AND condition*), so Spark coerces it to
+    Boolean the same way. A row whose results carry the engine's skip marker for a check carries that check without
+    its filter being considered.
     """
     terms = [F.lit(fingerprint) for fingerprint in sorted(skipped)]
     terms.extend(
         F.when(F.array_contains(engine_skipped, F.lit(fingerprint)), F.lit(fingerprint)).when(
-            ~F.coalesce(safe_filter_expr(filter_expr), F.lit(False)), F.lit(fingerprint)
+            ~F.coalesce(safe_filter_expr(filter_expr) & F.lit(True), F.lit(False)), F.lit(fingerprint)
         )
         for fingerprint, filter_expr in filtered_checks
     )

@@ -69,6 +69,14 @@ NON_BOOLEAN_FILTER_CHECK: DQRule = DQRowRule(
 RAISING_FILTER_CHECK: DQRule = DQRowRule(
     name="raising_filter_check", check_func=is_not_null, column="no_such_column", filter="1 / (amount - amount) > 0"
 )
+# A valid check whose filter is a string literal; the engine evaluates it as a Boolean predicate.
+STRING_FILTER_CHECK: DQRule = DQRowRule(
+    name="name_not_null_string_filter", check_func=is_not_null, column="name", filter="'true'"
+)
+# A valid check whose filter is always null, so no row is in scope and every row carries the check forward.
+NULL_FILTER_CHECK: DQRule = DQRowRule(
+    name="name_not_null_null_filter", check_func=is_not_null, column="name", filter="null"
+)
 # Its filter is unsafe SQL, so the engine skips it.
 UNSAFE_FILTER_CHECK: DQRule = DQRowRule(
     name="unsafe_filter_check", check_func=is_not_null, column="name", filter="amount > 0 -- drop table orders"
@@ -116,18 +124,21 @@ def _config(
     )
 
 
-def _engine(ws: WorkspaceClient, spark: SparkSession, extra_params: ExtraParams | None = None) -> DQEngine:
+def _engine(
+    ws: WorkspaceClient, spark: SparkSession, extra_params: ExtraParams | None = None, observe: bool = True
+) -> DQEngine:
     return DQEngine(
         workspace_client=ws,
         spark=spark,
-        observer=DQMetricsObserver(name="issue_tracking_tests"),
+        observer=DQMetricsObserver(name="issue_tracking_tests") if observe else None,
         extra_params=extra_params,
     )
 
 
 def _check(engine: DQEngine, spark: SparkSession, rows: list[InputRow], checks: list[DQRule]) -> DataFrame:
-    checked_df, _ = engine.apply_checks(spark.createDataFrame(rows, INPUT_SCHEMA), checks)
-    return checked_df
+    result = engine.apply_checks(spark.createDataFrame(rows, INPUT_SCHEMA), checks)
+    # The engine returns the checked DataFrame and its observation when it has an observer, otherwise the DataFrame.
+    return result[0] if isinstance(result, tuple) else result
 
 
 def _open_issues(spark: SparkSession, rows: Sequence[tuple[int, Sequence[str | None]]]) -> DataFrame:
@@ -435,11 +446,13 @@ def test_engine_skipped_check_with_invalid_filter_is_carried_without_compiling_i
     assert _rows(observations) == [_observation(2, _fps(NAME_NOT_NULL))]
 
 
+@pytest.mark.usefixtures("ansi_mode")
 def test_engine_skipped_check_filter_is_not_evaluated_on_skipped_rows(ws: WorkspaceClient, spark: SparkSession) -> None:
     """
-    The filter of a check the engine skipped is not evaluated for rows carrying its skip marker.
+    The filter of a check the engine skipped is not evaluated.
 
-    The filter divides by zero, which raises under ANSI mode if it is evaluated; the check is carried instead.
+    The filter divides by zero, which raises under ANSI mode (enabled here) if it is evaluated; the check is carried
+    instead.
     """
     checks = [NAME_NOT_NULL, RAISING_FILTER_CHECK]
     checked_df = _check(_engine(ws, spark), spark, [_row(1, "alice", 10), _row(2, None, 10)], checks)
@@ -448,6 +461,79 @@ def test_engine_skipped_check_filter_is_not_evaluated_on_skipped_rows(ws: Worksp
     observations = _observe(checked_df, _config(), checks, open_issues)
 
     assert _rows(observations) == [_observation(2, _fps(NAME_NOT_NULL))]
+
+
+@pytest.mark.usefixtures("ansi_mode")
+def test_suppressed_skipped_check_reported_by_the_caller_is_not_evaluated(
+    ws: WorkspaceClient, spark: SparkSession
+) -> None:
+    """With skipped results suppressed, a check the caller reports as skipped is carried and its filter not evaluated."""
+    checks = [NAME_NOT_NULL, RAISING_FILTER_CHECK]
+    engine = _engine(ws, spark, ExtraParams(suppress_skipped=True))
+    checked_df = _check(engine, spark, [_row(1, "alice", 10), _row(2, None, 10)], checks)
+    open_issues = _open_issues(spark, [(1, _fps(RAISING_FILTER_CHECK))])
+
+    observations = _observe(checked_df, _config(), checks, open_issues, skipped=frozenset(_fps(RAISING_FILTER_CHECK)))
+
+    assert _rows(observations) == [_observation(2, _fps(NAME_NOT_NULL))]
+
+
+def test_engine_skipped_check_with_python_udf_filter_is_not_evaluated(
+    ws: WorkspaceClient, spark: SparkSession, raising_filter_udf: str
+) -> None:
+    """
+    The filter of a check the engine skipped is not evaluated, even when it calls a Python UDF.
+
+    Spark evaluates Python UDFs outside conditional expressions, so the filter must not be in the plan at all. The
+    UDF raises whenever it runs.
+    """
+    raising_udf_check = DQRowRule(
+        name="raising_udf_filter_check",
+        check_func=is_not_null,
+        column="no_such_column",
+        filter=f"{raising_filter_udf}(amount)",
+    )
+    checks = [NAME_NOT_NULL, raising_udf_check]
+    checked_df = _check(_engine(ws, spark), spark, [_row(1, "alice", 10), _row(2, None, 10)], checks)
+    open_issues = _open_issues(spark, [(1, _fps(raising_udf_check))])
+
+    observations = _observe(checked_df, _config(), checks, open_issues)
+
+    assert _rows(observations) == [_observation(2, _fps(NAME_NOT_NULL))]
+
+
+@pytest.mark.usefixtures("ansi_mode")
+def test_string_filter_is_evaluated_as_a_boolean_predicate_like_the_engine(
+    ws: WorkspaceClient, spark: SparkSession
+) -> None:
+    """
+    A string-typed filter that the engine evaluates as a Boolean predicate is evaluated the same way.
+
+    Key 1 failed before and now passes inside the filter, so its issue resolves. Key 2 now fails. The metrics
+    observer does not accept a string filter, so the checks are applied without one.
+    """
+    checks = [STRING_FILTER_CHECK]
+    checked_df = _check(_engine(ws, spark, observe=False), spark, [_row(1, "alice", 10), _row(2, None, 10)], checks)
+    open_issues = _open_issues(spark, [(1, _fps(STRING_FILTER_CHECK))])
+
+    observations = _observe(checked_df, _config(), checks, open_issues)
+
+    assert _rows(observations) == _sorted_expected([_observation(1, []), _observation(2, _fps(STRING_FILTER_CHECK))])
+
+
+def test_null_filter_carries_previous_state_forward(ws: WorkspaceClient, spark: SparkSession) -> None:
+    """
+    A filter that is always null excludes every row, so the check keeps its last known state and never fails.
+
+    The metrics observer does not accept a null filter, so the checks are applied without one.
+    """
+    checks = [NULL_FILTER_CHECK]
+    checked_df = _check(_engine(ws, spark, observe=False), spark, [_row(1, "alice", 10), _row(2, None, 10)], checks)
+    open_issues = _open_issues(spark, [(1, _fps(NULL_FILTER_CHECK))])
+
+    observations = _observe(checked_df, _config(), checks, open_issues)
+
+    assert _rows(observations) == []
 
 
 def test_previous_failed_set_in_another_order_with_duplicates_and_nulls_is_not_a_change(
