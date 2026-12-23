@@ -6,7 +6,7 @@ same result columns a user's run produces. Expected outputs are written against 
 """
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime
 
 import pytest
@@ -61,6 +61,18 @@ ORDER_ID_UNIQUE: DQRule = DQDatasetRule(name="order_id_unique", check_func=is_un
 # Its column does not exist, so the engine skips it and marks its result as skipped on every row.
 MISSING_COLUMN_CHECK: DQRule = DQRowRule(name="missing_column_check", check_func=is_not_null, column="no_such_column")
 # Its filter does not resolve, so the engine skips it.
+# Its column does not exist, so the engine skips it; its filter resolves but is an integer, not a Boolean predicate.
+NON_BOOLEAN_FILTER_CHECK: DQRule = DQRowRule(
+    name="non_boolean_filter_check", check_func=is_not_null, column="no_such_column", filter="amount"
+)
+# Its column does not exist, so the engine skips it; its filter is a valid predicate that raises at run time (ANSI).
+RAISING_FILTER_CHECK: DQRule = DQRowRule(
+    name="raising_filter_check", check_func=is_not_null, column="no_such_column", filter="1 / (amount - amount) > 0"
+)
+# Its filter is unsafe SQL, so the engine skips it.
+UNSAFE_FILTER_CHECK: DQRule = DQRowRule(
+    name="unsafe_filter_check", check_func=is_not_null, column="name", filter="amount > 0 -- drop table orders"
+)
 MISSING_FILTER_COLUMN_CHECK: DQRule = DQRowRule(
     name="missing_filter_column_check", check_func=is_not_null, column="name", filter="no_such_column > 0"
 )
@@ -118,7 +130,7 @@ def _check(engine: DQEngine, spark: SparkSession, rows: list[InputRow], checks: 
     return checked_df
 
 
-def _open_issues(spark: SparkSession, rows: list[tuple[int, list[str]]]) -> DataFrame:
+def _open_issues(spark: SparkSession, rows: Sequence[tuple[int, Sequence[str | None]]]) -> DataFrame:
     return spark.createDataFrame(rows, OPEN_ISSUES_SCHEMA)
 
 
@@ -398,14 +410,57 @@ def test_engine_skipped_check_with_unresolvable_filter_does_not_break_the_run(
     assert _rows(observations) == [_observation(2, _fps(NAME_NOT_NULL))]
 
 
-def test_previous_failed_set_in_another_order_with_duplicates_is_not_a_change(
+@pytest.mark.parametrize("suppress_skipped", [False, True])
+@pytest.mark.parametrize(
+    "skipped_check",
+    [NON_BOOLEAN_FILTER_CHECK, UNSAFE_FILTER_CHECK],
+    ids=["non_boolean_filter", "unsafe_filter"],
+)
+def test_engine_skipped_check_with_invalid_filter_is_carried_without_compiling_it(
+    ws: WorkspaceClient, spark: SparkSession, skipped_check: DQRule, suppress_skipped: bool
+) -> None:
+    """
+    A check the engine skips, whose filter is not a safe Boolean predicate, keeps its last known state.
+
+    The filter is never compiled: a non-Boolean filter would fail the analysis of the observations, and an unsafe
+    one would be rejected. No fingerprints are passed by hand; the decision is taken from the applied checks.
+    """
+    checks = [NAME_NOT_NULL, skipped_check]
+    engine = _engine(ws, spark, ExtraParams(suppress_skipped=suppress_skipped))
+    checked_df = _check(engine, spark, [_row(1, "alice", 10), _row(2, None, 10)], checks)
+    open_issues = _open_issues(spark, [(1, _fps(skipped_check))])
+
+    observations = _observe(checked_df, _config(), checks, open_issues)
+
+    assert _rows(observations) == [_observation(2, _fps(NAME_NOT_NULL))]
+
+
+def test_engine_skipped_check_filter_is_not_evaluated_on_skipped_rows(ws: WorkspaceClient, spark: SparkSession) -> None:
+    """
+    The filter of a check the engine skipped is not evaluated for rows carrying its skip marker.
+
+    The filter divides by zero, which raises under ANSI mode if it is evaluated; the check is carried instead.
+    """
+    checks = [NAME_NOT_NULL, RAISING_FILTER_CHECK]
+    checked_df = _check(_engine(ws, spark), spark, [_row(1, "alice", 10), _row(2, None, 10)], checks)
+    open_issues = _open_issues(spark, [(1, _fps(RAISING_FILTER_CHECK))])
+
+    observations = _observe(checked_df, _config(), checks, open_issues)
+
+    assert _rows(observations) == [_observation(2, _fps(NAME_NOT_NULL))]
+
+
+def test_previous_failed_set_in_another_order_with_duplicates_and_nulls_is_not_a_change(
     ws: WorkspaceClient, spark: SparkSession
 ) -> None:
-    """The last known set is compared as a set: the same fingerprints unsorted or repeated are not a change."""
+    """
+    The last known set is compared as a set: the same fingerprints unsorted, repeated or with null elements are not
+    a change.
+    """
     checks = [NAME_NOT_NULL, AMOUNT_IN_RANGE]
     checked_df = _check(_engine(ws, spark), spark, [_row(1, None, 500)], checks)
     failed = _fps(NAME_NOT_NULL, AMOUNT_IN_RANGE)
-    open_issues = _open_issues(spark, [(1, [*reversed(failed), failed[-1]])])
+    open_issues = _open_issues(spark, [(1, [failed[-1], None, *failed, None])])
 
     observations = _observe(checked_df, _config(), checks, open_issues)
 
@@ -548,6 +603,44 @@ def test_sequence_by_records_with_the_same_sequence_are_collapsed(ws: WorkspaceC
         [
             _observation(1, _fps(NAME_NOT_NULL, AMOUNT_IN_RANGE), updated_at=1),
             _observation(1, [], updated_at=2),
+        ]
+    )
+
+
+def test_sequence_by_ties_with_mixed_deletes_and_null_sequence_are_collapsed(
+    ws: WorkspaceClient, spark: SparkSession
+) -> None:
+    """
+    Tied records are collapsed also when some are deletes, or when the sequence value is null.
+
+    Key 1 has a delete and a failing record at sequence 1: not all are deletes, so one non-delete observation is
+    written. Key 2 has only deletes at sequence 1 and open issues, so one delete is written. Key 3 has two records
+    with a null sequence, collapsed into one observation failing both checks.
+    """
+    config = _config(sequence_by="updated_at", apply_as_deletes="op = 'D'")
+    checks = [NAME_NOT_NULL, AMOUNT_IN_RANGE]
+    checked_df = _check(
+        _engine(ws, spark),
+        spark,
+        [
+            _row(1, "alice", 10, operation="D", updated_at=1),
+            _row(1, "alice", 500, operation=None, updated_at=1),
+            _row(2, "bob", 10, operation="D", updated_at=1),
+            _row(2, None, 10, operation="D", updated_at=1),
+            _row(3, None, 10, updated_at=None),
+            _row(3, "carol", 500, updated_at=None),
+        ],
+        checks,
+    )
+    open_issues = _open_issues(spark, [(2, _fps(NAME_NOT_NULL))])
+
+    observations = _observe(checked_df, config, checks, open_issues)
+
+    assert _rows(observations) == _sorted_expected(
+        [
+            _observation(1, _fps(AMOUNT_IN_RANGE), is_delete=False, updated_at=1),
+            _observation(2, [], is_delete=True, updated_at=1),
+            _observation(3, _fps(NAME_NOT_NULL, AMOUNT_IN_RANGE), is_delete=False, updated_at=None),
         ]
     )
 
@@ -757,6 +850,38 @@ def test_read_open_issues_overlays_observations_above_history_watermark(
     )
 
 
+def test_read_open_issues_overlays_observations_exactly_at_the_watermark(
+    make_issue_table: MakeIssueTable, spark: SparkSession
+) -> None:
+    """
+    An observation whose run_time equals the history watermark still takes precedence over the history.
+
+    The watermark is T1. Key 1's resolving observation at T1 overlays the history, so key 1 is no longer open.
+    Key 2's observation at T0 is below the watermark and is ignored, so key 2 stays open.
+    """
+    history = make_issue_table(
+        df=spark.createDataFrame(
+            [
+                _history_row(1, _fps(NAME_NOT_NULL), "run-1", T1, end_at=None),
+                _history_row(2, _fps(AMOUNT_IN_RANGE), "run-1", T1, end_at=None),
+            ],
+            schema=ISSUE_HISTORY_SCHEMA,
+        )
+    )
+    observations = make_issue_table(
+        df=spark.createDataFrame(
+            [(1, [], "run-2", T1), (2, [], "run-0", T0)],
+            schema=build_observation_schema(key_fields=[KEY_FIELD]),
+        )
+    )
+    config = _config(observations_config=OutputConfig(location=observations), history_location=history)
+
+    open_issues = read_open_issues(spark, config)
+
+    assert open_issues is not None
+    assert _rows(open_issues) == [_open_row(2, _fps(AMOUNT_IN_RANGE))]
+
+
 def test_read_open_issues_watermark_includes_processed_deletes(
     make_issue_table: MakeIssueTable, missing_table_name: str, spark: SparkSession
 ) -> None:
@@ -861,3 +986,51 @@ def test_read_open_issues_combines_observations_tied_on_run_time_and_sequence(
 
     assert open_issues is not None
     assert _rows(open_issues) == [_open_row(1, _fps(NAME_NOT_NULL, AMOUNT_IN_RANGE))]
+
+
+def test_read_open_issues_combines_ties_with_mixed_deletes_and_null_sequence(
+    make_issue_table: MakeIssueTable, missing_table_name: str, spark: SparkSession
+) -> None:
+    """
+    Tied latest observations are combined also when some are deletes, or when the sequence value is null.
+
+    Key 1 ties a failing observation with a delete: not all are deletes, so it stays open. Key 2 ties two deletes, so
+    it is not open. Key 3's null sequence sorts before sequence 3, so the observation at 3 is the latest. Key 4 ties
+    two observations with a null sequence, so its open set is their union.
+    """
+    observations = make_issue_table(
+        df=spark.createDataFrame(
+            [
+                (1, sorted(_fps(NAME_NOT_NULL)), "run-1", T2, False, 5),
+                (1, [], "run-2", T2, True, 5),
+                (2, [], "run-1", T2, True, 5),
+                (2, [], "run-2", T2, True, 5),
+                (3, sorted(_fps(NAME_NOT_NULL)), "run-1", T2, False, None),
+                (3, sorted(_fps(AMOUNT_IN_RANGE)), "run-2", T2, False, 3),
+                (4, sorted(_fps(NAME_NOT_NULL)), "run-1", T2, False, None),
+                (4, sorted(_fps(AMOUNT_IN_RANGE)), "run-2", T2, False, None),
+            ],
+            schema=build_observation_schema(
+                key_fields=[KEY_FIELD],
+                sequence_field=StructField("updated_at", IntegerType()),
+                include_delete=True,
+            ),
+        )
+    )
+    config = _config(
+        observations_config=OutputConfig(location=observations),
+        history_location=missing_table_name,
+        sequence_by="updated_at",
+        apply_as_deletes="op = 'D'",
+    )
+
+    open_issues = read_open_issues(spark, config)
+
+    assert open_issues is not None
+    assert _rows(open_issues) == _sorted_expected(
+        [
+            _open_row(1, _fps(NAME_NOT_NULL)),
+            _open_row(3, _fps(AMOUNT_IN_RANGE)),
+            _open_row(4, _fps(NAME_NOT_NULL, AMOUNT_IN_RANGE)),
+        ]
+    )

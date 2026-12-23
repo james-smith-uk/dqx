@@ -199,3 +199,14 @@ def test_read_open_issues_rejects_unsafe_apply_as_deletes_set_after_construction
 
     with pytest.raises(UnsafeSqlQueryError):
         read_open_issues(spark, config)
+
+
+def test_build_issue_observations_rejects_unsafe_apply_as_deletes_set_after_construction(
+    make_issue_tracking_config: MakeConfig,
+) -> None:
+    config = make_issue_tracking_config(apply_as_deletes="op = 'D'")
+    config.apply_as_deletes = "op = 'D'; DROP TABLE main.dq.orders"
+    checked_df = create_autospec(DataFrame)
+
+    with pytest.raises(UnsafeSqlQueryError):
+        build_issue_observations(checked_df, config, [], None, run_id="run-1", run_time=datetime(2025, 1, 1))
