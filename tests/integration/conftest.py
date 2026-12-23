@@ -3,9 +3,10 @@ import os
 import threading
 from datetime import datetime, timezone
 from io import BytesIO
+from collections.abc import Callable, Generator
 from typing import Any
 from unittest.mock import patch
-from pyspark.sql import DataFrame, functions as F
+from pyspark.sql import DataFrame, SparkSession, functions as F
 from pyspark.sql.types import (
     ArrayType,
     IntegerType,
@@ -25,6 +26,7 @@ from databricks.sdk.service.catalog import (
     ExternalLineageObject,
     ExternalLineageTable,
     ExternalMetadata,
+    SchemaInfo,
     SystemType,
 )
 from databricks.sdk.service.workspace import ImportFormat
@@ -38,6 +40,7 @@ from databricks.labs.dqx.engine import DQEngine
 from databricks.labs.dqx.installer.mixins import InstallationMixin
 from databricks.labs.dqx.rule import DQRule
 from databricks.labs.dqx.schema import dq_result_schema
+from databricks.labs.dqx.sql_utils import quote_table_name
 from databricks.sdk.service.compute import DataSecurityMode, Kind
 
 from tests.constants import TEST_CATALOG
@@ -884,7 +887,9 @@ ISSUE_HISTORY_SCHEMA = StructType(
 
 
 @pytest.fixture
-def make_issue_table(spark, make_schema, make_random):
+def make_issue_table(
+    spark: SparkSession, make_schema: Callable[..., SchemaInfo], make_random: Callable[[int], str]
+) -> Generator[Callable[..., str], None, None]:
     """
     Factory writing a DataFrame to a new Delta table in a fresh schema of the test catalog.
 
@@ -899,6 +904,13 @@ def make_issue_table(spark, make_schema, make_random):
         return full_name
 
     def delete(full_name: str) -> None:
-        spark.sql(f"DROP TABLE IF EXISTS {full_name}")
+        spark.sql(f"DROP TABLE IF EXISTS {quote_table_name(full_name)}")
 
     yield from factory("issue_table", create, delete)
+
+
+@pytest.fixture
+def missing_table_name(make_schema: Callable[..., SchemaInfo]) -> str:
+    """Three-part name of a table that does not exist, in a schema that does."""
+    schema = make_schema(catalog_name=TEST_CATALOG)
+    return f"{TEST_CATALOG}.{schema.name}.missing_issue_table"
