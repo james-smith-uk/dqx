@@ -7,9 +7,12 @@ check_metrics JSON per run.
 """
 
 import json
+from dataclasses import replace
 from datetime import datetime
 
+import pytest
 from pyspark.sql import DataFrame, SparkSession
+from pyspark.sql.types import IntegerType, StructField, StructType
 
 from databricks.labs.dqx.config import IssueTrackingConfig, OutputConfig
 from databricks.labs.dqx.issues.episodes import build_issue_episodes
@@ -313,3 +316,72 @@ def test_episodes_are_tracked_per_key(spark):
             _episode(2, FP_NAME, NAME_CHECK, T1, T2, False, "run-1", "run-2", "PASSED"),
         ]
     )
+
+
+@pytest.mark.parametrize(
+    "keys", [["order.id", "a`b"], ["order id", "_dqx_version_idx"], ["_dqx_start_at", "_dqx_next_run_id"]]
+)
+def test_literal_composite_keys_and_working_column_names(spark: SparkSession, keys: list[str]) -> None:
+    """Literal composite keys stay independent and retain their declared names, including working-column names."""
+    schema = StructType([*(StructField(key, IntegerType()) for key in keys), *ISSUE_HISTORY_SCHEMA.fields[1:]])
+    history = spark.createDataFrame(
+        [
+            (1, 10, [FP_NAME], "run-1", T1, (T1,), (T2,)),
+            (1, 10, [], "run-2", T2, (T2,), None),
+            (1, 20, [FP_NAME], "run-1", T1, (T1,), None),
+        ],
+        schema,
+    )
+    metrics = _metrics(spark, {"run-1": [_entry(NAME_CHECK, FP_NAME)], "run-2": [_entry(NAME_CHECK, FP_NAME)]})
+
+    episodes = build_issue_episodes(history, metrics, replace(CONFIG, keys=keys))
+
+    assert episodes.columns[:2] == keys
+    assert sorted((row[keys[0]], row[keys[1]], row["resolution_reason"]) for row in _rows(episodes)) == [
+        (1, 10, "PASSED"),
+        (1, 20, None),
+    ]
+
+
+def test_updated_version_uses_last_writer_run_times(spark: SparkSession) -> None:
+    """Updated run references choose last-writer metrics without moving validity boundaries."""
+    history = _history(
+        spark,
+        [
+            (1, [FP_NAME], "run-1", T2, (T1,), (T3,)),
+            (1, [], "run-2", T4, (T3,), None),
+        ],
+    )
+    metrics = spark.createDataFrame(
+        [
+            ("run-1", T1, "check_metrics", json.dumps([_entry("old_name", FP_NAME)])),
+            ("run-1", T2, "check_metrics", json.dumps([_entry(NAME_CHECK, FP_NAME)])),
+            ("run-2", T3, "check_metrics", json.dumps([_entry(NAME_CHECK, FP_NAME)])),
+            ("run-2", T4, "check_metrics", json.dumps([_entry(NAME_CHECK, FP_NAME_CHANGED)])),
+        ],
+        "run_id string, run_time timestamp, metric_name string, metric_value string",
+    )
+
+    episodes = build_issue_episodes(history, metrics, CONFIG)
+
+    assert _rows(episodes) == [_episode(1, FP_NAME, NAME_CHECK, T1, T3, False, "run-1", "run-2", "RULE_CHANGED")]
+
+
+def test_missing_closing_metrics_is_rule_removed(spark: SparkSession) -> None:
+    """A successor without any metrics resolves the episode as RULE_REMOVED."""
+    history = _history(spark, [_version(1, [FP_NAME], "run-1", T1, T2), _version(1, [], "run-2", T2, None)])
+    metrics = _metrics(spark, {"run-1": [_entry(NAME_CHECK, FP_NAME)]})
+
+    episodes = build_issue_episodes(history, metrics, CONFIG)
+
+    assert _rows(episodes) == [_episode(1, FP_NAME, NAME_CHECK, T1, T2, False, "run-1", "run-2", "RULE_REMOVED")]
+
+
+def test_equal_starts_order_by_end_with_nulls_last(spark: SparkSession) -> None:
+    """A zero-length failed version precedes its current passing successor at the same start time."""
+    history = _history(spark, [_version(1, [], "run-2", T1, None), _version(1, [FP_NAME], "run-1", T1, T1)])
+    metrics = _metrics(spark, {"run-1": [_entry(NAME_CHECK, FP_NAME)], "run-2": [_entry(NAME_CHECK, FP_NAME)]})
+
+    episodes = build_issue_episodes(history, metrics, CONFIG)
+
+    assert _rows(episodes) == [_episode(1, FP_NAME, NAME_CHECK, T1, T1, False, "run-1", "run-2", "PASSED")]

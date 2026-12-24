@@ -1,24 +1,29 @@
+from unittest.mock import create_autospec
+
 import pytest
+from pyspark.sql import DataFrame
 
 from databricks.labs.dqx.config import IssueTrackingConfig, OutputConfig
 from databricks.labs.dqx.errors import InvalidConfigError, InvalidParameterError
-from databricks.labs.dqx.issues.episodes import build_episode_view_ddl
+from databricks.labs.dqx.issues.episodes import build_episode_view_ddl, build_issue_episodes
 
 EXPECTED_VIEW_DDL = """CREATE OR REPLACE VIEW `main`.`dq`.`orders_issue_episodes` AS
 WITH versions AS (
-  SELECT `order_id`, `failed_fingerprints`, `run_id`, `__START_AT` AS `_dqx_start_at`, `__END_AT` AS `_dqx_end_at`,
+  SELECT `order_id`, `failed_fingerprints`, `run_id`, `run_time`, `__START_AT` AS `_dqx_start_at`, `__END_AT` AS `_dqx_end_at`,
     `__START_AT`.`run_time` AS `_dqx_start_time`, `__END_AT`.`run_time` AS `_dqx_end_time`
   FROM `main`.`dq`.`orders_issue_history`
 ),
 ordered AS (
   SELECT *,
-    row_number() OVER (PARTITION BY `order_id` ORDER BY `_dqx_start_at`) AS `_dqx_version_idx`,
-    CASE WHEN `_dqx_end_at` = lead(`_dqx_start_at`) OVER (PARTITION BY `order_id` ORDER BY `_dqx_start_at`)
-      THEN lead(`run_id`) OVER (PARTITION BY `order_id` ORDER BY `_dqx_start_at`) END AS `_dqx_next_run_id`
+    row_number() OVER (PARTITION BY `order_id` ORDER BY `_dqx_start_at`, `_dqx_end_at` NULLS LAST) AS `_dqx_version_idx`,
+    CASE WHEN `_dqx_end_at` = lead(`_dqx_start_at`) OVER (PARTITION BY `order_id` ORDER BY `_dqx_start_at`, `_dqx_end_at` NULLS LAST)
+      THEN lead(`run_id`) OVER (PARTITION BY `order_id` ORDER BY `_dqx_start_at`, `_dqx_end_at` NULLS LAST) END AS `_dqx_next_run_id`,
+    CASE WHEN `_dqx_end_at` = lead(`_dqx_start_at`) OVER (PARTITION BY `order_id` ORDER BY `_dqx_start_at`, `_dqx_end_at` NULLS LAST)
+      THEN lead(`run_time`) OVER (PARTITION BY `order_id` ORDER BY `_dqx_start_at`, `_dqx_end_at` NULLS LAST) END AS `_dqx_next_run_time`
   FROM versions
 ),
 present AS (
-  SELECT `order_id`, `_dqx_version_idx`, `_dqx_start_time`, `_dqx_end_time`, `run_id`, `_dqx_next_run_id`,
+  SELECT `order_id`, `_dqx_version_idx`, `_dqx_start_time`, `_dqx_end_time`, `run_id`, `run_time`, `_dqx_next_run_id`, `_dqx_next_run_time`,
     explode(`failed_fingerprints`) AS `rule_fingerprint`
   FROM ordered
 ),
@@ -44,8 +49,10 @@ episodes AS (
   SELECT `order_id`, `rule_fingerprint`, `_dqx_episode_no`,
     min_by(`_dqx_start_time`, `_dqx_version_idx`) AS `valid_from`,
     min_by(`run_id`, `_dqx_version_idx`) AS `opened_run_id`,
+    min_by(`run_time`, `_dqx_version_idx`) AS `_dqx_opened_run_time`,
     max_by(`_dqx_end_time`, `_dqx_version_idx`) AS `valid_to`,
-    max_by(`_dqx_next_run_id`, `_dqx_version_idx`) AS `resolved_run_id`
+    max_by(`_dqx_next_run_id`, `_dqx_version_idx`) AS `resolved_run_id`,
+    max_by(`_dqx_next_run_time`, `_dqx_version_idx`) AS `_dqx_resolved_run_time`
   FROM islands
   GROUP BY `order_id`, `rule_fingerprint`, `_dqx_episode_no`
 ),
@@ -66,9 +73,9 @@ latest_names AS (
   GROUP BY `rule_fingerprint`
 ),
 run_refs AS (
-  SELECT `opened_run_id` AS `_dqx_ref_run_id`, `valid_from` AS `_dqx_ref_time` FROM episodes
+  SELECT `opened_run_id` AS `_dqx_ref_run_id`, `_dqx_opened_run_time` AS `_dqx_ref_time` FROM episodes
   UNION
-  SELECT `resolved_run_id` AS `_dqx_ref_run_id`, `valid_to` AS `_dqx_ref_time` FROM episodes
+  SELECT `resolved_run_id` AS `_dqx_ref_run_id`, `_dqx_resolved_run_time` AS `_dqx_ref_time` FROM episodes
   WHERE `resolved_run_id` IS NOT NULL
 ),
 resolution_points AS (
@@ -101,11 +108,11 @@ rule_sets AS (
 ),
 named AS (
   SELECT e.`order_id`, e.`rule_fingerprint`, e.`_dqx_episode_no`, e.`valid_from`, e.`valid_to`,
-    e.`opened_run_id`, e.`resolved_run_id`,
+    e.`opened_run_id`, e.`resolved_run_id`, e.`_dqx_resolved_run_time`,
     coalesce(o.`check_name`, l.`_dqx_latest_check_name`) AS `check_name`
   FROM episodes e
   LEFT JOIN rule_sets o
-    ON o.`_dqx_ref_run_id` = e.`opened_run_id` AND o.`_dqx_ref_time` = e.`valid_from` AND o.`rule_fingerprint` = e.`rule_fingerprint`
+    ON o.`_dqx_ref_run_id` = e.`opened_run_id` AND o.`_dqx_ref_time` = e.`_dqx_opened_run_time` AND o.`rule_fingerprint` = e.`rule_fingerprint`
   LEFT JOIN latest_names l ON l.`rule_fingerprint` = e.`rule_fingerprint`
 ),
 judged AS (
@@ -115,7 +122,7 @@ judged AS (
     max(CASE WHEN c.`check_name` = n.`check_name` THEN 1 ELSE 0 END) AS `_dqx_name_in_closing_run`
   FROM named n
   LEFT JOIN rule_sets c
-    ON c.`_dqx_ref_run_id` = n.`resolved_run_id` AND c.`_dqx_ref_time` = n.`valid_to`
+    ON c.`_dqx_ref_run_id` = n.`resolved_run_id` AND c.`_dqx_ref_time` = n.`_dqx_resolved_run_time`
     AND (c.`rule_fingerprint` = n.`rule_fingerprint` OR c.`check_name` = n.`check_name`)
   GROUP BY n.`order_id`, n.`rule_fingerprint`, n.`_dqx_episode_no`, n.`valid_from`, n.`valid_to`, n.`opened_run_id`,
     n.`resolved_run_id`, n.`check_name`
@@ -194,3 +201,17 @@ def test_episode_view_ddl_revalidates_a_config_changed_after_construction():
     config.history_location = "main.dq.orders; DROP TABLE main.dq.x"
     with pytest.raises(InvalidConfigError):
         build_episode_view_ddl(config, "main.dq.metrics", "main.dq.episodes")
+
+
+def test_issue_episodes_revalidates_config_before_accessing_dataframes() -> None:
+    """Invalid configuration fails without touching Spark or either input DataFrame."""
+    config = _config(["order_id"])
+    config.keys = []
+    history = create_autospec(DataFrame)
+    metrics = create_autospec(DataFrame)
+
+    with pytest.raises(InvalidConfigError):
+        build_issue_episodes(history, metrics, config)
+
+    assert not history.mock_calls
+    assert not metrics.mock_calls

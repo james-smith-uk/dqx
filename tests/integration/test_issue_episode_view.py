@@ -4,6 +4,7 @@ Integration tests: the episode view created from *build_episode_view_ddl* return
 """
 
 import json
+from collections.abc import Callable, Generator
 from datetime import datetime
 
 import pytest
@@ -18,9 +19,11 @@ from pyspark.sql.types import (
     TimestampType,
 )
 from databricks.labs.pytester.fixtures.baseline import factory
+from databricks.sdk.service.catalog import SchemaInfo
 
 from databricks.labs.dqx.config import IssueTrackingConfig, OutputConfig
 from databricks.labs.dqx.issues.episodes import build_episode_view_ddl, build_issue_episodes
+from databricks.labs.dqx.sql_utils import quote_table_name
 
 from tests.constants import TEST_CATALOG
 from tests.integration.conftest import ISSUE_HISTORY_SCHEMA
@@ -29,6 +32,7 @@ from tests.integration.conftest import ISSUE_HISTORY_SCHEMA
 T1 = datetime(2025, 1, 1, 9, 0, 0)
 T2 = datetime(2025, 1, 1, 10, 0, 0)
 T3 = datetime(2025, 1, 1, 11, 0, 0)
+T4 = datetime(2025, 1, 1, 12, 0, 0)
 # The run time of each run's observations and of its summary metrics row, for the runs of the tests below.
 RUN_TIMES = {"run-1": T1, "run-2": T2, "run-3": T3}
 # Metrics run times that match no history run time, for the fallback cases.
@@ -102,7 +106,9 @@ def _metrics_at(spark: SparkSession, rows: list[tuple[str, datetime | None, list
 
 
 @pytest.fixture
-def make_episode_view(spark, make_schema, make_random):
+def make_episode_view(
+    spark: SparkSession, make_schema: Callable[..., SchemaInfo], make_random: Callable[[int], str]
+) -> Generator[Callable[..., str], None, None]:
     """Factory creating the episode view for a config and metrics table; the view is dropped even on failure."""
 
     def create(*, config: IssueTrackingConfig, metrics_location: str) -> str:
@@ -112,7 +118,7 @@ def make_episode_view(spark, make_schema, make_random):
         return view_location
 
     def delete(view_location: str) -> None:
-        spark.sql(f"DROP VIEW IF EXISTS {view_location}")
+        spark.sql(f"DROP VIEW IF EXISTS {quote_table_name(view_location)}")
 
     yield from factory("episode_view", create, delete)
 
@@ -127,11 +133,15 @@ def _reasons_by_valid_from(rows: list[dict]) -> list[str | None]:
 
 
 def _assert_view_matches_episodes(
-    spark: SparkSession, create_view, history_location: str, metrics_location: str
+    spark: SparkSession,
+    create_view: Callable[..., str],
+    history_location: str,
+    metrics_location: str,
+    keys: list[str] | None = None,
 ) -> list[dict]:
     """Asserts the view and the DataFrame function return the same rows, and returns them."""
     config = IssueTrackingConfig(
-        keys=["order_id"],
+        keys=["order_id"] if keys is None else keys,
         observations_config=OutputConfig(location=f"{TEST_CATALOG}.issues.observations"),
         history_location=history_location,
     )
@@ -408,3 +418,107 @@ def test_null_metrics_run_time_resolves_through_the_fallback(spark, make_issue_t
     rows = _assert_view_matches_episodes(spark, make_episode_view, history, metrics)
 
     assert [(row["check_name"], row["resolution_reason"]) for row in rows] == [(NAME_CHECK, "PASSED")]
+
+
+def test_literal_composite_keys_match_view(
+    spark: SparkSession, make_issue_table: Callable[..., str], make_episode_view: Callable[..., str]
+) -> None:
+    """A composite key with dots and backticks remains literal in the view and DataFrame result."""
+    keys = ["order.id", "a`b"]
+    schema = StructType([*(StructField(key, IntegerType()) for key in keys), *ISSUE_HISTORY_SCHEMA.fields[1:]])
+    history = make_issue_table(
+        df=spark.createDataFrame(
+            [
+                (1, 10, [FP_NAME], "run-1", T1, (T1,), (T2,)),
+                (1, 10, [], "run-2", T2, (T2,), None),
+                (1, 20, [FP_NAME], "run-1", T1, (T1,), None),
+            ],
+            schema,
+        )
+    )
+    metrics = make_issue_table(
+        df=_metrics_rows(spark, {"run-1": [_entry(NAME_CHECK, FP_NAME)], "run-2": [_entry(NAME_CHECK, FP_NAME)]})
+    )
+
+    rows = _assert_view_matches_episodes(spark, make_episode_view, history, metrics, keys=keys)
+
+    assert sorted((row["order.id"], row["a`b"], row["resolution_reason"]) for row in rows) == [
+        (1, 10, "PASSED"),
+        (1, 20, None),
+    ]
+
+
+def test_updated_version_run_references_match_view(
+    spark: SparkSession, make_issue_table: Callable[..., str], make_episode_view: Callable[..., str]
+) -> None:
+    """The view pairs run identifiers with last-writer times while preserving validity boundaries."""
+    history = make_issue_table(
+        df=spark.createDataFrame(
+            [
+                (1, [FP_NAME], "run-1", T2, (T1,), (T3,)),
+                (1, [], "run-2", T4, (T3,), None),
+            ],
+            ISSUE_HISTORY_SCHEMA,
+        )
+    )
+    metrics = make_issue_table(
+        df=_metrics_at(
+            spark,
+            [
+                ("run-1", T1, [_entry("old_name", FP_NAME)]),
+                ("run-1", T2, [_entry(NAME_CHECK, FP_NAME)]),
+                ("run-2", T3, [_entry(NAME_CHECK, FP_NAME)]),
+                ("run-2", T4, [_entry(NAME_CHECK, FP_NAME_CHANGED)]),
+            ],
+        )
+    )
+
+    rows = _assert_view_matches_episodes(spark, make_episode_view, history, metrics)
+
+    assert [(row["check_name"], row["valid_from"], row["valid_to"], row["resolution_reason"]) for row in rows] == [
+        (NAME_CHECK, T1, T3, "RULE_CHANGED")
+    ]
+
+
+def test_missing_closing_metrics_matches_view(
+    spark: SparkSession, make_issue_table: Callable[..., str], make_episode_view: Callable[..., str]
+) -> None:
+    """A closing run without any metrics is RULE_REMOVED in both interfaces."""
+    history = make_issue_table(
+        df=spark.createDataFrame(
+            [
+                _version(1, [FP_NAME], "run-1", T1, T2),
+                _version(1, [], "run-2", T2, None),
+            ],
+            ISSUE_HISTORY_SCHEMA,
+        )
+    )
+    metrics = make_issue_table(df=_metrics_rows(spark, {"run-1": [_entry(NAME_CHECK, FP_NAME)]}))
+
+    rows = _assert_view_matches_episodes(spark, make_episode_view, history, metrics)
+
+    assert _reasons_by_valid_from(rows) == ["RULE_REMOVED"]
+
+
+def test_equal_starts_order_by_end_matches_view(
+    spark: SparkSession, make_issue_table: Callable[..., str], make_episode_view: Callable[..., str]
+) -> None:
+    """A tied start orders the closed version before its current successor, regardless of input order."""
+    history = make_issue_table(
+        df=spark.createDataFrame(
+            [
+                _version(1, [], "run-2", T1, None),
+                _version(1, [FP_NAME], "run-1", T1, T1),
+            ],
+            ISSUE_HISTORY_SCHEMA,
+        )
+    )
+    metrics = make_issue_table(
+        df=_metrics_rows(spark, {"run-1": [_entry(NAME_CHECK, FP_NAME)], "run-2": [_entry(NAME_CHECK, FP_NAME)]})
+    )
+
+    rows = _assert_view_matches_episodes(spark, make_episode_view, history, metrics)
+
+    assert [(row["valid_from"], row["valid_to"], row["resolved_run_id"], row["resolution_reason"]) for row in rows] == [
+        (T1, T1, "run-2", "PASSED")
+    ]

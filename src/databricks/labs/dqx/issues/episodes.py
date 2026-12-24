@@ -4,6 +4,7 @@ from pyspark.sql import DataFrame, Window
 from pyspark.sql import functions as F
 
 from databricks.labs.dqx.config import IssueTrackingConfig
+from databricks.labs.dqx.issues.observations import internal_key_names, key_columns, original_key_columns
 from databricks.labs.dqx.schema.issue_tracking_schema import (
     EPISODE_CHECK_NAME_COLUMN,
     EPISODE_IS_CURRENT_COLUMN,
@@ -21,6 +22,7 @@ from databricks.labs.dqx.schema.issue_tracking_schema import (
     RESOLUTION_RULE_CHANGED,
     RESOLUTION_RULE_REMOVED,
     RUN_ID_COLUMN,
+    RUN_TIME_COLUMN,
 )
 from databricks.labs.dqx.sql_utils import quote_column_name, quote_table_name
 from databricks.labs.dqx.utils import escape_sql_string_literal
@@ -35,20 +37,23 @@ _CHECK_METRICS_METRIC_NAME = "check_metrics"
 _CHECK_METRICS_JSON_SCHEMA = "ARRAY<STRUCT<check_name: STRING, rule_fingerprint: STRING>>"
 _ENTRY_ALIAS = "entry"
 
-# Internal columns. The *_dqx_* prefix keeps them apart from user key columns.
+# Working columns; declared keys are projected to separate internal names before these are added.
 _VERSION_START_AT = "_dqx_start_at"
 _VERSION_END_AT = "_dqx_end_at"
 _VERSION_START_TIME = "_dqx_start_time"
 _VERSION_END_TIME = "_dqx_end_time"
 _VERSION_INDEX = "_dqx_version_idx"
 _NEXT_RUN_ID = "_dqx_next_run_id"
+_NEXT_RUN_TIME = "_dqx_next_run_time"
+_OPENED_RUN_TIME = "_dqx_opened_run_time"
+_RESOLVED_RUN_TIME = "_dqx_resolved_run_time"
 _PREVIOUS_INDEX = "_dqx_prev_idx"
 _PREVIOUS_NEXT_RUN_ID = "_dqx_prev_next_run_id"
 _NEW_EPISODE = "_dqx_new_episode"
 _EPISODE_NO = "_dqx_episode_no"
 _LATEST_CHECK_NAME = "_dqx_latest_check_name"
 _OPENED_CHECK_NAME = "_dqx_opened_check_name"
-# A run reference is (run_id, run_time) of a version: the run that opened an episode or the run that closed it.
+# A run reference is the version's last writer (run_id, run_time), independent of its validity boundaries.
 _REF_RUN_ID = "_dqx_ref_run_id"
 _REF_TIME = "_dqx_ref_time"
 _METRICS_TIME = "_dqx_metrics_time"
@@ -75,13 +80,19 @@ def build_issue_episodes(history_df: DataFrame, metrics_df: DataFrame, config: I
     Builds one row per (key, check) issue episode from the SCD Type 2 issue history.
 
     The rule set of a run is read from the summary metrics table. A version's run is joined on (*run_id*, *run_time*),
-    where the *run_time* of a version is the run time of its observation. The metrics row of that run is the one with
+    using the version's own *run_time* column. The metrics row of that run is the one with
     exactly that *run_time*. Without one, the metrics row of the same *run_id* with the greatest *run_time* at or before
     the version's *run_time* is used, or the earliest one when there is none. That fallback covers streaming runs,
     which keep one *run_id* and one rule set for every micro-batch while their metrics rows carry their own run time,
     and metrics tables written before the run time was shared. The rule set of the opening run gives the check name,
     and the rule set of the closing run (the successor version's run) decides between PASSED, RULE_CHANGED and
-    RULE_REMOVED.
+    RULE_REMOVED. A missing metrics row for the closing run is reported as RULE_REMOVED.
+
+    Same-state observations can update a version's *run_id* and *run_time* in place. *opened_run_id* identifies the
+    last writer of the episode's first version; the closing run is the last writer of its successor version.
+    These run references use the versions' own *run_time* columns, while *valid_from* and *valid_to* remain the
+    *__START_AT* and *__END_AT* times. Versions with equal *__START_AT* sort by *__END_AT*, with nulls last.
+    Declared keys are renamed internally so literal column names and names of working columns are safe.
 
     The identity of a metrics run is (*run_id*, *run_time*). Two saves made with the same engine and the same
     *run_time_overwrite* share both values and merge their rule sets, so they cannot be told apart here. Issue tracking
@@ -98,18 +109,24 @@ def build_issue_episodes(history_df: DataFrame, metrics_df: DataFrame, config: I
         Key columns, *rule_fingerprint*, *check_name*, *valid_from*, *valid_to*, *is_current*, *opened_run_id*,
         *resolved_run_id* and *resolution_reason* (PASSED, ROW_DELETED, RULE_CHANGED or RULE_REMOVED; null while
         open).
+
+    Raises:
+        InvalidConfigError: If *config* is no longer valid, e.g. its keys were emptied after construction.
+        UnsafeSqlQueryError: If *apply_as_deletes* is unsafe.
     """
-    keys = list(config.keys)
-    by_key = Window.partitionBy(*keys).orderBy(_VERSION_START_AT)
+    config.validate()
+    keys = internal_key_names(config.keys)
+    by_key = Window.partitionBy(*keys).orderBy(F.col(_VERSION_START_AT), F.col(_VERSION_END_AT).asc_nulls_last())
 
     # Versions are ordered by the full __START_AT struct, so versions written in one run with the same run_time
     # (several sequence_by values) keep their order. A version has a successor only when its __END_AT struct equals
     # the successor's __START_AT struct. A delete closes a version without a successor, which leaves a gap.
     versions = (
         history_df.select(
-            *keys,
+            *key_columns(config.keys),
             F.col(FAILED_FINGERPRINTS_COLUMN),
             F.col(RUN_ID_COLUMN),
+            F.col(RUN_TIME_COLUMN),
             F.col(HISTORY_START_AT_COLUMN).alias(_VERSION_START_AT),
             F.col(HISTORY_END_AT_COLUMN).alias(_VERSION_END_AT),
             F.col(f"{HISTORY_START_AT_COLUMN}.run_time").alias(_VERSION_START_TIME),
@@ -123,6 +140,13 @@ def build_issue_episodes(history_df: DataFrame, metrics_df: DataFrame, config: I
                 F.lead(RUN_ID_COLUMN).over(by_key),
             ),
         )
+        .withColumn(
+            _NEXT_RUN_TIME,
+            F.when(
+                F.col(_VERSION_END_AT) == F.lead(_VERSION_START_AT).over(by_key),
+                F.lead(RUN_TIME_COLUMN).over(by_key),
+            ),
+        )
     )
 
     # One row per version and failed fingerprint. A version without failed fingerprints contributes no rows.
@@ -132,7 +156,9 @@ def build_issue_episodes(history_df: DataFrame, metrics_df: DataFrame, config: I
         _VERSION_START_TIME,
         _VERSION_END_TIME,
         RUN_ID_COLUMN,
+        RUN_TIME_COLUMN,
         _NEXT_RUN_ID,
+        _NEXT_RUN_TIME,
         F.explode(FAILED_FINGERPRINTS_COLUMN).alias(EPISODE_RULE_FINGERPRINT_COLUMN),
     )
 
@@ -158,8 +184,10 @@ def build_issue_episodes(history_df: DataFrame, metrics_df: DataFrame, config: I
     episodes = islands.groupBy(*keys, EPISODE_RULE_FINGERPRINT_COLUMN, _EPISODE_NO).agg(
         F.min_by(_VERSION_START_TIME, _VERSION_INDEX).alias(EPISODE_VALID_FROM_COLUMN),
         F.min_by(RUN_ID_COLUMN, _VERSION_INDEX).alias(EPISODE_OPENED_RUN_ID_COLUMN),
+        F.min_by(RUN_TIME_COLUMN, _VERSION_INDEX).alias(_OPENED_RUN_TIME),
         F.max_by(_VERSION_END_TIME, _VERSION_INDEX).alias(EPISODE_VALID_TO_COLUMN),
         F.max_by(_NEXT_RUN_ID, _VERSION_INDEX).alias(EPISODE_RESOLVED_RUN_ID_COLUMN),
+        F.max_by(_NEXT_RUN_TIME, _VERSION_INDEX).alias(_RESOLVED_RUN_TIME),
     )
 
     # Rule sets of the opening and closing runs of every version reference, each resolved by (run_id, run_time).
@@ -169,7 +197,7 @@ def build_issue_episodes(history_df: DataFrame, metrics_df: DataFrame, config: I
     # Check name: the opening run's name for the fingerprint, else the name from the latest run that reports it.
     opened_names = rule_sets.select(
         F.col(_REF_RUN_ID).alias(EPISODE_OPENED_RUN_ID_COLUMN),
-        F.col(_REF_TIME).alias(EPISODE_VALID_FROM_COLUMN),
+        F.col(_REF_TIME).alias(_OPENED_RUN_TIME),
         F.col(EPISODE_RULE_FINGERPRINT_COLUMN),
         F.col(EPISODE_CHECK_NAME_COLUMN).alias(_OPENED_CHECK_NAME),
     )
@@ -182,7 +210,7 @@ def build_issue_episodes(history_df: DataFrame, metrics_df: DataFrame, config: I
     named = (
         episodes.join(
             opened_names,
-            [EPISODE_OPENED_RUN_ID_COLUMN, EPISODE_VALID_FROM_COLUMN, EPISODE_RULE_FINGERPRINT_COLUMN],
+            [EPISODE_OPENED_RUN_ID_COLUMN, _OPENED_RUN_TIME, EPISODE_RULE_FINGERPRINT_COLUMN],
             "left",
         )
         .join(latest_names, [EPISODE_RULE_FINGERPRINT_COLUMN], "left")
@@ -190,7 +218,7 @@ def build_issue_episodes(history_df: DataFrame, metrics_df: DataFrame, config: I
         .drop(_OPENED_CHECK_NAME, _LATEST_CHECK_NAME)
     )
 
-    # The closing run's rule set, keyed by its reference (resolved_run_id, valid_to). A row matches when the closing
+    # The closing run's rule set, keyed by its last-writer run_id and run_time. A row matches when the closing
     # run has the fingerprint or the check name.
     closing = rule_sets.select(
         F.col(_REF_RUN_ID).alias(_CLOSING_RUN_ID),
@@ -200,7 +228,7 @@ def build_issue_episodes(history_df: DataFrame, metrics_df: DataFrame, config: I
     )
     match_condition = (
         (F.col(EPISODE_RESOLVED_RUN_ID_COLUMN) == F.col(_CLOSING_RUN_ID))
-        & (F.col(EPISODE_VALID_TO_COLUMN) == F.col(_CLOSING_TIME))
+        & (F.col(_RESOLVED_RUN_TIME) == F.col(_CLOSING_TIME))
         & (
             (F.col(EPISODE_RULE_FINGERPRINT_COLUMN) == F.col(_CLOSING_FINGERPRINT))
             | (F.col(EPISODE_CHECK_NAME_COLUMN) == F.col(_CLOSING_CHECK_NAME))
@@ -238,7 +266,7 @@ def build_issue_episodes(history_df: DataFrame, metrics_df: DataFrame, config: I
     )
 
     return judged.select(
-        *keys,
+        *original_key_columns(config.keys),
         EPISODE_RULE_FINGERPRINT_COLUMN,
         EPISODE_CHECK_NAME_COLUMN,
         EPISODE_VALID_FROM_COLUMN,
@@ -283,22 +311,22 @@ def _check_entries(metrics_df: DataFrame) -> DataFrame:
 def _episode_run_refs(episodes: DataFrame) -> DataFrame:
     """
     Returns the distinct run references of the episodes: the opening run of each episode, and its closing run when
-    the episode is resolved. The run time of a reference is *valid_from* for the opening run and *valid_to* for the
-    closing run, which is the run time of the successor version.
+    the episode is resolved. Reference times come from the first version's and successor version's own *run_time*
+    columns, which can be updated by same-state observations independently of the validity boundaries.
 
     Args:
-        episodes: Episodes with *opened_run_id*, *valid_from*, *resolved_run_id* and *valid_to*.
+        episodes: Episodes with opening and resolving run identifiers and their internal last-writer run times.
 
     Returns:
         Columns *_dqx_ref_run_id* and *_dqx_ref_time*, unique per reference.
     """
     opened = episodes.select(
         F.col(EPISODE_OPENED_RUN_ID_COLUMN).alias(_REF_RUN_ID),
-        F.col(EPISODE_VALID_FROM_COLUMN).alias(_REF_TIME),
+        F.col(_OPENED_RUN_TIME).alias(_REF_TIME),
     )
     closed = episodes.filter(F.col(EPISODE_RESOLVED_RUN_ID_COLUMN).isNotNull()).select(
         F.col(EPISODE_RESOLVED_RUN_ID_COLUMN).alias(_REF_RUN_ID),
-        F.col(EPISODE_VALID_TO_COLUMN).alias(_REF_TIME),
+        F.col(_RESOLVED_RUN_TIME).alias(_REF_TIME),
     )
     return opened.union(closed).distinct()
 
@@ -380,7 +408,13 @@ def build_episode_view_ddl(config: IssueTrackingConfig, metrics_location: str, v
 
     The view resolves the rule set of each run by (*run_id*, *run_time*) with the same rule as *build_issue_episodes*:
     the metrics row with exactly the version's *run_time*, else the greatest earlier *run_time* of that *run_id*, else
-    the earliest one. Check names and the closing run's rule set are both resolved this way.
+    the earliest one. Check names and the closing run's rule set are both resolved this way. A missing metrics row
+    for the closing run is reported as RULE_REMOVED.
+
+    Same-state observations can update *run_id* and *run_time* in place. *opened_run_id* is the last writer of the
+    episode's first version, and its successor version supplies the closing run reference. Both references use the
+    versions' own *run_time* columns; validity boundaries still use *__START_AT* and *__END_AT*. Equal *__START_AT*
+    values are ordered by *__END_AT*, with nulls last.
 
     Args:
         config: Issue tracking configuration.
@@ -393,6 +427,7 @@ def build_episode_view_ddl(config: IssueTrackingConfig, metrics_location: str, v
     Raises:
         InvalidConfigError: If *config* is no longer valid, e.g. after it was changed following construction.
         InvalidParameterError: If *metrics_location* or *view_location* is not a valid table or view name.
+        UnsafeSqlQueryError: If *apply_as_deletes* is unsafe.
     """
     config.validate()
     return _EPISODE_VIEW_TEMPLATE.format_map(_episode_view_identifiers(config, metrics_location, view_location))
@@ -450,6 +485,9 @@ def _episode_view_identifiers(config: IssueTrackingConfig, metrics_location: str
         "end_time": quote_column_name(_VERSION_END_TIME),
         "version_index": quote_column_name(_VERSION_INDEX),
         "next_run_id": quote_column_name(_NEXT_RUN_ID),
+        "next_run_time": quote_column_name(_NEXT_RUN_TIME),
+        "opened_run_time": quote_column_name(_OPENED_RUN_TIME),
+        "resolved_run_time": quote_column_name(_RESOLVED_RUN_TIME),
         "previous_index": quote_column_name(_PREVIOUS_INDEX),
         "previous_next_run_id": quote_column_name(_PREVIOUS_NEXT_RUN_ID),
         "new_episode": quote_column_name(_NEW_EPISODE),
@@ -472,19 +510,21 @@ def _episode_view_identifiers(config: IssueTrackingConfig, metrics_location: str
 # Episode view SQL, equivalent to build_issue_episodes. Placeholders are filled by _episode_view_identifiers.
 _EPISODE_VIEW_TEMPLATE = """CREATE OR REPLACE VIEW {view} AS
 WITH versions AS (
-  SELECT {key_list}, {failed}, {run_id}, {raw_start_at} AS {start_at}, {raw_end_at} AS {end_at},
+  SELECT {key_list}, {failed}, {run_id}, {run_time}, {raw_start_at} AS {start_at}, {raw_end_at} AS {end_at},
     {raw_start_time} AS {start_time}, {raw_end_time} AS {end_time}
   FROM {history}
 ),
 ordered AS (
   SELECT *,
-    row_number() OVER (PARTITION BY {key_list} ORDER BY {start_at}) AS {version_index},
-    CASE WHEN {end_at} = lead({start_at}) OVER (PARTITION BY {key_list} ORDER BY {start_at})
-      THEN lead({run_id}) OVER (PARTITION BY {key_list} ORDER BY {start_at}) END AS {next_run_id}
+    row_number() OVER (PARTITION BY {key_list} ORDER BY {start_at}, {end_at} NULLS LAST) AS {version_index},
+    CASE WHEN {end_at} = lead({start_at}) OVER (PARTITION BY {key_list} ORDER BY {start_at}, {end_at} NULLS LAST)
+      THEN lead({run_id}) OVER (PARTITION BY {key_list} ORDER BY {start_at}, {end_at} NULLS LAST) END AS {next_run_id},
+    CASE WHEN {end_at} = lead({start_at}) OVER (PARTITION BY {key_list} ORDER BY {start_at}, {end_at} NULLS LAST)
+      THEN lead({run_time}) OVER (PARTITION BY {key_list} ORDER BY {start_at}, {end_at} NULLS LAST) END AS {next_run_time}
   FROM versions
 ),
 present AS (
-  SELECT {key_list}, {version_index}, {start_time}, {end_time}, {run_id}, {next_run_id},
+  SELECT {key_list}, {version_index}, {start_time}, {end_time}, {run_id}, {run_time}, {next_run_id}, {next_run_time},
     explode({failed}) AS {fingerprint}
   FROM ordered
 ),
@@ -510,8 +550,10 @@ episodes AS (
   SELECT {key_list}, {fingerprint}, {episode_no},
     min_by({start_time}, {version_index}) AS {valid_from},
     min_by({run_id}, {version_index}) AS {opened_run_id},
+    min_by({run_time}, {version_index}) AS {opened_run_time},
     max_by({end_time}, {version_index}) AS {valid_to},
-    max_by({next_run_id}, {version_index}) AS {resolved_run_id}
+    max_by({next_run_id}, {version_index}) AS {resolved_run_id},
+    max_by({next_run_time}, {version_index}) AS {resolved_run_time}
   FROM islands
   GROUP BY {key_list}, {fingerprint}, {episode_no}
 ),
@@ -532,9 +574,9 @@ latest_names AS (
   GROUP BY {fingerprint}
 ),
 run_refs AS (
-  SELECT {opened_run_id} AS {ref_run_id}, {valid_from} AS {ref_time} FROM episodes
+  SELECT {opened_run_id} AS {ref_run_id}, {opened_run_time} AS {ref_time} FROM episodes
   UNION
-  SELECT {resolved_run_id} AS {ref_run_id}, {valid_to} AS {ref_time} FROM episodes
+  SELECT {resolved_run_id} AS {ref_run_id}, {resolved_run_time} AS {ref_time} FROM episodes
   WHERE {resolved_run_id} IS NOT NULL
 ),
 resolution_points AS (
@@ -567,11 +609,11 @@ rule_sets AS (
 ),
 named AS (
   SELECT {key_list_e}, e.{fingerprint}, e.{episode_no}, e.{valid_from}, e.{valid_to},
-    e.{opened_run_id}, e.{resolved_run_id},
+    e.{opened_run_id}, e.{resolved_run_id}, e.{resolved_run_time},
     coalesce(o.{check_name}, l.{latest_check_name}) AS {check_name}
   FROM episodes e
   LEFT JOIN rule_sets o
-    ON o.{ref_run_id} = e.{opened_run_id} AND o.{ref_time} = e.{valid_from} AND o.{fingerprint} = e.{fingerprint}
+    ON o.{ref_run_id} = e.{opened_run_id} AND o.{ref_time} = e.{opened_run_time} AND o.{fingerprint} = e.{fingerprint}
   LEFT JOIN latest_names l ON l.{fingerprint} = e.{fingerprint}
 ),
 judged AS (
@@ -581,7 +623,7 @@ judged AS (
     max(CASE WHEN c.{check_name} = n.{check_name} THEN 1 ELSE 0 END) AS {name_in_closing}
   FROM named n
   LEFT JOIN rule_sets c
-    ON c.{ref_run_id} = n.{resolved_run_id} AND c.{ref_time} = n.{valid_to}
+    ON c.{ref_run_id} = n.{resolved_run_id} AND c.{ref_time} = n.{resolved_run_time}
     AND (c.{fingerprint} = n.{fingerprint} OR c.{check_name} = n.{check_name})
   GROUP BY {key_list_n}, n.{fingerprint}, n.{episode_no}, n.{valid_from}, n.{valid_to}, n.{opened_run_id},
     n.{resolved_run_id}, n.{check_name}
