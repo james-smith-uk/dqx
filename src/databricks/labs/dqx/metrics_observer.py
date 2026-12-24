@@ -551,4 +551,4 @@ def _build_checked_count_expr(check: DQRule, skipped_checks: set[str]) -> str:
         return _SKIPPED_CHECKED_COUNT
     if not check_filter:
         return "count(1)"
-    return f"count(case when (\n{check_filter}\n) then 1 end)"
+    return f"count(case when (\n{check_filter}\n) and true then 1 end)"

@@ -2,6 +2,7 @@
 
 from unittest.mock import create_autospec
 
+import pytest
 from pyspark.sql import DataFrame, Observation
 from pyspark.sql.types import ArrayType, StringType, StructField, StructType
 from pyspark.sql.connect.observation import Observation as SparkConnectObservation
@@ -166,7 +167,7 @@ def test_check_metrics_expr_checked_count_without_filter():
 def test_check_metrics_expr_checked_count_with_filter():
     expr = DQMetricsObserver().get_metrics([_rule("id_is_not_null", filter="age > 30")])[-1]
 
-    assert "cast(count(case when (\nage > 30\n) then 1 end) as string)" in expr
+    assert "cast(count(case when (\nage > 30\n) and true then 1 end) as string)" in expr
 
 
 def test_check_metrics_expr_checked_count_with_dataset_rule_filter():
@@ -174,7 +175,7 @@ def test_check_metrics_expr_checked_count_with_dataset_rule_filter():
     expr = DQMetricsObserver().get_metrics([check])[-1]
 
     assert '"check_name":"id_is_not_unique"' in expr
-    assert "cast(count(case when (\nage > 30\n) then 1 end) as string)" in expr
+    assert "cast(count(case when (\nage > 30\n) and true then 1 end) as string)" in expr
 
 
 def test_check_metrics_expr_checked_count_with_unsafe_filter():
@@ -198,14 +199,14 @@ def test_check_metrics_expr_checked_count_with_row_filter_kwarg():
     )
     expr = DQMetricsObserver().get_metrics([check])[-1]
 
-    assert "cast(count(case when (\nage > 30\n) then 1 end) as string)" in expr
+    assert "cast(count(case when (\nage > 30\n) and true then 1 end) as string)" in expr
 
 
 def test_check_metrics_expr_checked_count_with_positional_row_filter():
     check = DQDatasetRule(check_func=check_funcs.is_unique, columns=["id"], check_func_args=[True, "age > 30"])
     expr = DQMetricsObserver().get_metrics([check])[-1]
 
-    assert "cast(count(case when (\nage > 30\n) then 1 end) as string)" in expr
+    assert "cast(count(case when (\nage > 30\n) and true then 1 end) as string)" in expr
 
 
 def test_check_metrics_expr_matches_on_rule_fingerprint_when_present_in_results():
@@ -299,7 +300,14 @@ def test_check_metrics_expr_includes_violation_rate_rounded_with_null_fallback()
 def test_check_metrics_expr_violation_rate_uses_filtered_checked_count():
     expr = DQMetricsObserver().get_metrics([_rule("id_is_not_null", filter="age > 30")])[-1]
 
-    assert "as double) * 100, count(case when (\nage > 30\n) then 1 end)), 2)" in expr
+    assert "as double) * 100, count(case when (\nage > 30\n) and true then 1 end)), 2)" in expr
+
+
+@pytest.mark.parametrize("filter_expr", ["'true'", "'false'", "NULL"])
+def test_check_metrics_expr_uses_boolean_context_for_filter_literals(filter_expr: str) -> None:
+    expr = DQMetricsObserver().get_metrics([_rule("id_is_not_null", filter=filter_expr)])[-1]
+
+    assert f"count(case when (\n{filter_expr}\n) and true then 1 end)" in expr
 
 
 def test_check_metrics_expr_violation_rate_is_null_for_skipped_check():

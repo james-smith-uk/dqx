@@ -6,9 +6,11 @@ from datetime import datetime
 
 import pytest
 import pyspark.sql.functions as F
+from pyspark.sql import SparkSession
 from pyspark.sql.types import StructType, StructField, IntegerType, StringType
 from pyspark.testing.utils import assertDataFrameEqual
 
+from databricks.sdk import WorkspaceClient
 from databricks.sdk.errors import NotFound
 from databricks.labs.dqx.config import (
     InputConfig,
@@ -3223,6 +3225,27 @@ def test_observer_check_metrics_with_filters_metadata_and_duplicate_names(ws, sp
     checked_df.count()
 
     assert json.loads(observation.get["check_metrics"]) == ENRICHED_CHECK_METRICS
+
+
+def test_observer_check_metrics_with_boolean_coercible_filters(ws: WorkspaceClient, spark: SparkSession) -> None:
+    observer = DQMetricsObserver(name="test_observer")
+    engine = DQEngine(workspace_client=ws, spark=spark, observer=observer)
+    data = spark.createDataFrame([(1,), (None,)], "id int")
+    checks = [
+        DQRowRule(name=name, check_func=is_not_null, column="id", filter=filter_expr)
+        for name, filter_expr in (("string_true", "'true'"), ("string_false", "'false'"), ("null", "NULL"))
+    ]
+
+    checked_data, observation = engine.apply_checks(data, checks)
+    checked_data.collect()
+
+    metrics = {metric["check_name"]: metric for metric in json.loads(observation.get["check_metrics"])}
+    assert {name: metric["checked_count"] for name, metric in metrics.items()} == {
+        "string_true": 2,
+        "string_false": 0,
+        "null": 0,
+    }
+    assert metrics["string_true"]["violation_rate"] == 50.0
 
 
 def test_compute_summary_metrics_check_metrics_with_filters_metadata_and_duplicate_names(ws, spark):
