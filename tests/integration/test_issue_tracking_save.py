@@ -30,10 +30,8 @@ from databricks.labs.dqx.rule import DQRowRule, DQRule
 from databricks.labs.dqx.sql_utils import quote_table_name
 
 from tests.constants import TEST_CATALOG
-from tests.integration import test_issue_history
 
 
-reserve_issue_history_table = test_issue_history.reserve_issue_history_table
 INPUT_SCHEMA = "order_id int, name string, amount int"
 CHECKS: list[DQRule] = [
     DQRowRule(name="name_not_null", check_func=is_not_null, column="name"),
@@ -311,6 +309,38 @@ def test_issue_tracking_multi_run_batch_save(
     assert spark.table(tables.output).count() == expected_output_rows
     if variant.quarantine:
         assert spark.table(tables.quarantine).count() == 6
+
+
+def test_issue_tracking_metrics_only_save(ws: WorkspaceClient, spark: SparkSession, issue_save_tables: _Tables) -> None:
+    tables = issue_save_tables
+    history = DQIssueHistory(
+        ws,
+        spark,
+        IssueTrackingConfig(
+            keys=["order_id"],
+            observations_config=OutputConfig(location=tables.observations),
+            history_location=tables.history,
+        ),
+    )
+    engine = DQEngine(
+        ws,
+        spark=spark,
+        extra_params=ExtraParams(run_id_overwrite="run-1", run_time_overwrite=RUN_TIMES[0].isoformat()),
+        observer=DQMetricsObserver(name="orders"),
+        issue_history=history,
+    )
+    spark.createDataFrame(BATCHES[0], INPUT_SCHEMA).write.format("delta").mode("overwrite").saveAsTable(tables.input)
+
+    engine.apply_checks_and_save_in_table(
+        input_config=InputConfig(location=tables.input),
+        metrics_config=OutputConfig(location=tables.metrics),
+        checks=CHECKS,
+    )
+
+    assert _issue_rows(spark, tables.observations, "run-1") == _expected(by_metadata=False).observations[0]
+    _assert_summary_metrics(spark, tables, 1)
+    assert not spark.catalog.tableExists(tables.output)
+    assert not spark.catalog.tableExists(tables.quarantine)
 
 
 def test_issue_tracking_batch_save_rejects_duplicate_run_time(

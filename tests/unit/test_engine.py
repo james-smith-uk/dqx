@@ -15,6 +15,9 @@ from databricks.sdk.errors import DatabricksError
 from databricks.labs.dqx import engine as engine_module
 from databricks.labs.dqx import telemetry as telemetry_module
 from databricks.labs.dqx.__version__ import __version__
+from databricks.labs.dqx.actions import FailPipeline
+from databricks.labs.dqx.actions.dq_action import DQAction
+from databricks.labs.dqx.actions.evaluator import ActionEvaluator
 from databricks.labs.dqx.config import ExtraParams
 from databricks.labs.dqx.checks_storage import (
     BaseChecksStorageHandlerFactory,
@@ -1080,63 +1083,79 @@ def test_save_with_issue_history_rejects_unsupported_environment(mock_workspace_
 
 _SERVER_TIME = datetime(2025, 1, 1, 8, tzinfo=timezone.utc)
 _SERVER_TIME_MICROS = 1735718400_000_000  # _SERVER_TIME in microseconds since the epoch, as the Spark server returns it
+_SAVE_METHOD_NAMES = ("apply_checks_and_save_in_table", "apply_checks_by_metadata_and_save_in_table")
+_TrackedSaveEngineFactory = Callable[[str | None, ActionEvaluator | None], tuple[DQEngine, Mock, Mock]]
+
+
+@pytest.fixture
+def make_tracked_save_engine(
+    mock_workspace_client: WorkspaceClient,
+    mock_spark: Mock,
+    make_dataframe_mock: Callable[..., Mock],
+) -> _TrackedSaveEngineFactory:
+    """Returns a factory for tracked saves whose Spark server clock reads *_SERVER_TIME*."""
+
+    def create(run_time_overwrite: str | None, evaluator: ActionEvaluator | None) -> tuple[DQEngine, Mock, Mock]:
+        mock_spark.conf.get.return_value = None
+        mock_spark.range.return_value.select.return_value.first.return_value = [_SERVER_TIME_MICROS]
+        checked_df = make_dataframe_mock()
+        observer = _metrics_observer()
+        issue_history = create_autospec(DQIssueHistory, instance=True)
+        issue_history.config = IssueTrackingConfig(
+            keys=["order_id"],
+            observations_config=OutputConfig(location="catalog.schema.observations"),
+            history_location="catalog.schema.history",
+        )
+        issue_history.ws = mock_workspace_client
+        issue_history.spark = mock_spark
+        issue_history.read_open_issues.return_value = None
+        issue_history.history_exists.return_value = True
+        issue_history.latest_observed_run_time.return_value = None
+        engine = DQEngine(
+            mock_workspace_client,
+            mock_spark,
+            engine=_CheckedDataCore(
+                mock_workspace_client,
+                mock_spark,
+                checked_df,
+                observer,
+                ExtraParams(run_time_overwrite=run_time_overwrite),
+            ),
+            observer=observer,
+            issue_history=issue_history,
+            actions=[DQAction(action=FailPipeline(), name="fail_on_errors")] if evaluator is not None else None,
+            action_evaluator_factory=(lambda _: evaluator) if evaluator is not None else None,
+        )
+        return engine, checked_df, issue_history
+
+    return create
 
 
 @pytest.fixture
 def tracked_save_engine(
-    mock_workspace_client: WorkspaceClient,
-    mock_spark: Mock,
-    make_dataframe_mock: Callable[..., Mock],
-    request: pytest.FixtureRequest,
+    make_tracked_save_engine: _TrackedSaveEngineFactory, request: pytest.FixtureRequest
 ) -> tuple[DQEngine, Mock, Mock]:
-    """Builds an engine with an issue history whose checks return a batch checked DataFrame.
-
-    Returns the engine, the checked DataFrame and the issue history. The Spark server clock reads *_SERVER_TIME*.
-    """
-    mock_spark.conf.get.return_value = None
-    mock_spark.range.return_value.select.return_value.first.return_value = [_SERVER_TIME_MICROS]
-    checked_df = make_dataframe_mock()
-    observer = _metrics_observer()
-    issue_history = create_autospec(DQIssueHistory, instance=True)
-    issue_history.config = IssueTrackingConfig(
-        keys=["order_id"],
-        observations_config=OutputConfig(location="catalog.schema.observations"),
-        history_location="catalog.schema.history",
-    )
-    issue_history.ws = mock_workspace_client
-    issue_history.spark = mock_spark
-    issue_history.read_open_issues.return_value = None
-    issue_history.history_exists.return_value = True
-    issue_history.latest_observed_run_time.return_value = None
-    engine = DQEngine(
-        mock_workspace_client,
-        mock_spark,
-        engine=_CheckedDataCore(
-            mock_workspace_client,
-            mock_spark,
-            checked_df,
-            observer,
-            ExtraParams(run_time_overwrite=getattr(request, "param", None)),
-        ),
-        observer=observer,
-        issue_history=issue_history,
-    )
-    return engine, checked_df, issue_history
+    """Builds a tracked engine, its checked DataFrame and its issue history."""
+    return make_tracked_save_engine(getattr(request, "param", None), None)
 
 
-@pytest.mark.parametrize("tracked_save_engine", [_SERVER_TIME.isoformat()], indirect=True)
+@pytest.mark.parametrize(
+    "tracked_save_engine", [_SERVER_TIME.isoformat(), None], indirect=True, ids=["override", "server"]
+)
+@pytest.mark.parametrize("save_method_name", _SAVE_METHOD_NAMES)
 @pytest.mark.parametrize("latest", [_SERVER_TIME, _SERVER_TIME + timedelta(seconds=1)])
 def test_save_with_issue_history_batch_rejects_non_increasing_run_time(
     tracked_save_engine: tuple[DQEngine, Mock, Mock],
     mock_spark: Mock,
     written_locations: Callable[[Mock], list[str]],
     latest: datetime,
+    save_method_name: str,
 ) -> None:
     engine, checked_df, issue_history = tracked_save_engine
     issue_history.latest_observed_run_time.return_value = latest
 
-    with pytest.raises(InvalidParameterError, match="must be later than"):
-        engine.apply_checks_and_save_in_table(
+    with pytest.raises(InvalidParameterError, match=r"must be later than .*Use a later run_time_overwrite"):
+        getattr(engine, save_method_name)(
             input_config=InputConfig(location="catalog.schema.input"),
             output_config=OutputConfig(location="catalog.schema.output"),
             quarantine_config=OutputConfig(location="catalog.schema.quarantine"),
@@ -1148,6 +1167,53 @@ def test_save_with_issue_history_batch_rejects_non_increasing_run_time(
     assert not written_locations(mock_spark)
     issue_history.ensure_observations_table.assert_not_called()
     issue_history.create.assert_not_called()
+
+
+@pytest.mark.parametrize("save_method_name", _SAVE_METHOD_NAMES)
+def test_tracked_metrics_only_save_populates_observation_while_checks_are_cached(
+    tracked_save_engine: tuple[DQEngine, Mock, Mock],
+    mock_spark: Mock,
+    written_locations: Callable[[Mock], list[str]],
+    save_method_name: str,
+) -> None:
+    engine, checked_df, _ = tracked_save_engine
+
+    getattr(engine, save_method_name)(
+        input_config=InputConfig(location="catalog.schema.input"),
+        metrics_config=OutputConfig(location="catalog.schema.metrics"),
+        checks=[],
+    )
+
+    checked_df.observe.return_value.count.assert_called_once_with()
+    relevant_calls = [
+        call[0].rsplit(".", 1)[-1]
+        for call in checked_df.mock_calls
+        if call[0] in {"persist", "observe().count", "unpersist"} or call[0].endswith(".saveAsTable")
+    ]
+    assert relevant_calls == ["persist", "saveAsTable", "count", "unpersist"]
+    assert written_locations(checked_df) == ["catalog.schema.observations"]
+    assert _metrics_rows(mock_spark)
+
+
+def test_tracked_batch_actions_share_the_run_time_of_metrics_and_observations(
+    make_tracked_save_engine: _TrackedSaveEngineFactory,
+    mock_spark: Mock,
+    observation_columns: Callable[[Mock], list[str]],
+) -> None:
+    evaluator = create_autospec(ActionEvaluator, instance=True)
+    engine, checked_df, _ = make_tracked_save_engine(None, evaluator)
+
+    engine.apply_checks_and_save_in_table(
+        input_config=InputConfig(location="catalog.schema.input"),
+        output_config=OutputConfig(location="catalog.schema.output"),
+        metrics_config=OutputConfig(location="catalog.schema.metrics"),
+        checks=[],
+    )
+
+    evaluator.evaluate.assert_called_once()
+    assert evaluator.evaluate.call_args.args[0].run_time == _SERVER_TIME
+    assert {row["run_time"] for row in _metrics_rows(mock_spark)} == {_SERVER_TIME}
+    assert str(F.lit(_SERVER_TIME).alias("run_time")) in observation_columns(checked_df)
 
 
 @pytest.mark.parametrize("tracked_save_engine", [_SERVER_TIME.isoformat()], indirect=True)

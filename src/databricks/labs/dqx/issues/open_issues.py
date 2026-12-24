@@ -149,8 +149,8 @@ def _history_watermark(history: DataFrame) -> DataFrame:
 def _at_or_above_watermark(observations: DataFrame, history: DataFrame) -> DataFrame:
     """Keeps the observations with *run_time* at or above the history watermark, or all when history is empty.
 
-    An observation from the run at the watermark may not be processed yet. Overlaying one that is processed is
-    harmless, since the history holds the same state for it.
+    Keep equality because independent writers can append observations tied at the watermark, and not all of them
+    may have been processed yet. Overlaying an already processed observation is harmless.
     """
     watermark = _history_watermark(history)
     at_or_above = F.col(_WATERMARK_COLUMN).isNull() | (F.col(RUN_TIME_COLUMN) >= F.col(_WATERMARK_COLUMN))

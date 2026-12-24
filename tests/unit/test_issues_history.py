@@ -1,9 +1,10 @@
 from collections.abc import Callable
+from datetime import datetime, timezone
 from unittest.mock import MagicMock, create_autospec
 
 import pytest
 from pyspark.errors import PySparkException
-from pyspark.sql import DataFrame, SparkSession
+from pyspark.sql import DataFrame, Row, SparkSession
 from pyspark.sql.catalog import Catalog
 from pyspark.sql.types import LongType, StringType, StructField
 
@@ -22,7 +23,7 @@ from databricks.labs.dqx.config import IssueTrackingConfig
 from databricks.labs.dqx.errors import ComputationError, InvalidConfigError, MissingResourceError
 from databricks.labs.dqx.errors import IssueHistoryBusyError as CanonicalBusyError
 from databricks.labs.dqx.issues import IssueHistoryBusyError as ExportedBusyError
-from databricks.labs.dqx.issues import history
+from databricks.labs.dqx.issues import history, latest_observed_run_time
 from databricks.labs.dqx.issues.ddl import build_history_ddl
 from databricks.labs.dqx.issues.history import DQIssueHistory, IssueHistoryBusyError
 
@@ -261,6 +262,57 @@ def test_history_exists_checks_history_table(
 
     assert DQIssueHistory(ws, spark, make_issue_tracking_config()).history_exists() is True
     spark.catalog.tableExists.assert_called_once_with(HISTORY)
+
+
+@pytest.mark.parametrize(
+    ("has_history", "has_observations", "result_micros", "expected"),
+    [
+        pytest.param(True, False, 1_000_025, datetime(1970, 1, 1, 0, 0, 1, 25, timezone.utc), id="history-only"),
+        pytest.param(
+            False, True, 2_000_000, datetime(1970, 1, 1, 0, 0, 2, tzinfo=timezone.utc), id="observations-only"
+        ),
+        pytest.param(True, True, 3_000_000, datetime(1970, 1, 1, 0, 0, 3, tzinfo=timezone.utc), id="both"),
+        pytest.param(True, True, None, None, id="empty-tables"),
+        pytest.param(False, False, None, None, id="no-tables"),
+    ],
+)
+def test_latest_observed_run_time(
+    spark: MagicMock,
+    make_issue_tracking_config: MakeConfig,
+    has_history: bool,
+    has_observations: bool,
+    result_micros: int | None,
+    expected: datetime | None,
+) -> None:
+    config = make_issue_tracking_config()
+    history_table = create_autospec(DataFrame, instance=True)
+    observations_table = create_autospec(DataFrame, instance=True)
+    tables = {config.history_location: history_table, config.observations_config.location: observations_table}
+    existing = {config.history_location: has_history, config.observations_config.location: has_observations}
+    spark.table.side_effect = tables.__getitem__
+    spark.catalog.tableExists.side_effect = existing.__getitem__
+    history_aggregate = history_table.agg.return_value
+    observations_aggregate = observations_table.agg.return_value
+    history_aggregate.select.return_value.first.return_value = Row(micros=result_micros)
+    observations_aggregate.withColumnRenamed.return_value.select.return_value.first.return_value = Row(
+        micros=result_micros
+    )
+    combined = observations_aggregate.crossJoin.return_value
+    combined.select.return_value.select.return_value.first.return_value = Row(micros=result_micros)
+
+    assert latest_observed_run_time(spark, config) == expected
+
+    assert [call.args[0] for call in spark.table.call_args_list] == [
+        name for name, exists in existing.items() if exists
+    ]
+    if has_history:
+        history_expr = str(history_table.agg.call_args.args[0])
+        assert "__START_AT" in history_expr and "__END_AT" in history_expr
+    if has_observations:
+        assert "max(run_time)" in str(observations_table.agg.call_args.args[0]).lower()
+    if has_history and has_observations:
+        observations_aggregate.crossJoin.assert_called_once_with(history_aggregate)
+        assert "greatest" in str(combined.select.call_args.args[0]).lower()
 
 
 @pytest.mark.parametrize("apply_as_deletes", [None, "op = 'D'"])

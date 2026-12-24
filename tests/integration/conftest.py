@@ -32,6 +32,7 @@ from databricks.sdk.service.catalog import (
 )
 from databricks.sdk.service.workspace import ImportFormat
 from databricks.labs.blueprint.installation import Installation
+from databricks.labs.lsql.backends import StatementExecutionBackend
 from databricks.labs.pytester.fixtures.baseline import factory
 from databricks.labs.dqx.checks_serializer import serialize_checks
 from databricks.labs.dqx.rule_fingerprint import compute_rule_fingerprint, compute_rule_set_fingerprint_by_metadata
@@ -868,6 +869,22 @@ def get_rule_set_fingerprint_from_checks(versioning_rules_checks: list[dict] | N
     if not versioning_rules_checks:
         return None
     return versioning_rules_checks[0].get("rule_set_fingerprint", None)
+
+
+@pytest.fixture
+def reserve_issue_history_table(
+    sql_backend: StatementExecutionBackend,
+) -> Generator[Callable[..., str], None, None]:
+    """Register each issue table separately so a failed drop cannot prevent cleanup of another table."""
+
+    def create(*, location: str) -> str:
+        return location
+
+    def delete(location: str) -> None:
+        sql_backend.execute(f"DROP TABLE IF EXISTS {quote_table_name(location)}")
+        logger.info("Cleaned up issue history test table.")
+
+    yield from factory("issue_history_table", create, delete)
 
 
 # Shape of an issue history table: declared key columns, the tracked attribute and bookkeeping columns.

@@ -1,7 +1,7 @@
 """Live AUTO CDC history creation, SCD Type 2 transitions, and nested sequence fields."""
 
 import logging
-from collections.abc import Callable, Generator
+from collections.abc import Callable
 from datetime import datetime, timedelta
 
 import pytest
@@ -9,7 +9,6 @@ from pyspark.sql import SparkSession
 from pyspark.sql.types import IntegerType, StructField, StructType, TimestampType
 
 from databricks.labs.lsql.backends import StatementExecutionBackend
-from databricks.labs.pytester.fixtures.baseline import factory
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.retries import retried
 from databricks.sdk.service.catalog import SchemaInfo
@@ -20,7 +19,6 @@ from databricks.labs.dqx.engine import DQEngineCore
 from databricks.labs.dqx.issues import DQIssueHistory, build_issue_observations, build_refresh_sql
 from databricks.labs.dqx.issues.history import is_busy_message
 from databricks.labs.dqx.rule import DQRowRule, DQRule
-from databricks.labs.dqx.sql_utils import quote_table_name
 
 from tests.constants import TEST_CATALOG
 
@@ -29,22 +27,6 @@ MakeHistory = Callable[..., DQIssueHistory]
 INPUT_SCHEMA = "order_id int, name string, op string, updated_at int"
 T0 = datetime(2025, 1, 1, 8)
 T1 = datetime(2025, 1, 1, 9)
-
-
-@pytest.fixture
-def reserve_issue_history_table(
-    sql_backend: StatementExecutionBackend,
-) -> Generator[Callable[..., str], None, None]:
-    """Register each table separately so a failed drop cannot prevent cleanup of another table."""
-
-    def create(*, location: str) -> str:
-        return location
-
-    def delete(location: str) -> None:
-        sql_backend.execute(f"DROP TABLE IF EXISTS {quote_table_name(location)}")
-        logger.info("Cleaned up issue history test table.")
-
-    yield from factory("issue_history_table", create, delete)
 
 
 @pytest.fixture

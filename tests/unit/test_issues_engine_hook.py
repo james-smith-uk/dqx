@@ -12,6 +12,7 @@ from pyspark.sql.types import IntegerType, LongType, StringType, StructField, St
 from databricks.sdk import WorkspaceClient
 
 from databricks.labs.dqx.config import IssueTrackingConfig, OutputConfig
+from databricks.labs.dqx.errors import ComputationError
 from databricks.labs.dqx.issues import DQIssueHistory, IssueHistoryBusyError
 from databricks.labs.dqx.issues import engine_hook
 from databricks.labs.dqx.issues.engine_hook import save_issue_observations
@@ -163,6 +164,20 @@ def test_busy_history_create_is_logged_and_the_run_completes(make_checked_df, ca
 
     assert _step_names(steps) == ["append", "create"]
     assert "busy" in caplog.text
+
+
+def test_history_create_failure_is_raised_after_observations_are_appended(
+    make_checked_df: Callable[[], Mock],
+) -> None:
+    checked_df = make_checked_df()
+    issue_history = _issue_history(_config(), observations_exist=True, history_exists=False)
+    issue_history.create.side_effect = ComputationError("Issue tracking statement failed on Spark.")
+    steps = _hook_steps(checked_df, issue_history)
+
+    with pytest.raises(ComputationError, match="Issue tracking statement failed"):
+        _save(checked_df, issue_history)
+
+    assert _step_names(steps) == ["append", "create"]
 
 
 def test_server_run_time_reads_the_spark_server_clock():

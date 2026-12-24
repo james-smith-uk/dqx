@@ -1397,6 +1397,7 @@ class DQEngine(DQEngineBase):
         quarantine_location: str | None = None,
         checks_location: str | None = None,
         rule_set_fingerprint: str | None = None,
+        run_time: datetime | None = None,
     ) -> list[ActionResult]:
         """Evaluate all configured actions against the observed metrics from the latest batch run.
 
@@ -1418,6 +1419,8 @@ class DQEngine(DQEngineBase):
             quarantine_location: Path/URI where quarantined rows are written, or *None*.
             checks_location: Path/URI of the checks definition file, or *None*.
             rule_set_fingerprint: Fingerprint of the rule set applied, or *None*.
+            run_time: Run time shared with the issue observations and metrics, if supplied. Otherwise use
+                *run_time_overwrite* or the current time.
 
         Returns:
             List of *ActionResult* instances for every action that actually fired.  Returns an
@@ -1431,7 +1434,7 @@ class DQEngine(DQEngineBase):
         if evaluator is None:
             return []
 
-        run_time = self._engine.run_time_overwrite or datetime.now(timezone.utc)
+        run_time = run_time or self._engine.run_time_overwrite or datetime.now(timezone.utc)
         context = ActionContext(
             metrics=observed_metrics,
             run_id=self._engine.run_id,
@@ -1526,6 +1529,7 @@ class DQEngine(DQEngineBase):
                 quarantine_location=quarantine_config.location if quarantine_config else None,
                 checks_location=checks_location,
                 rule_set_fingerprint=rule_set_fingerprint,
+                run_time=metrics_run_time,
             )
 
     @staticmethod
@@ -1610,12 +1614,15 @@ class DQEngine(DQEngineBase):
 
     def _batch_issue_run_time(self) -> datetime | None:
         """
-        Returns the run time of a batch save with issue tracking, shared by its observations and its summary metrics.
+        Returns the run time of a tracked batch save, shared by observations, summary metrics and actions.
 
         The run time is taken from the Spark server clock once per run, unless *run_time_overwrite* is set. It is the
         *SEQUENCE BY* key across runs, so it must not depend on the clock of the client, which can be skewed under
         Databricks Connect. The summary metrics row of the run gets the same value, so that the metrics row and the
         observations of the run join on (*run_id*, *run_time*).
+
+        If a save failed after appending observations, they remain recorded. To retry with an override, use a
+        *run_time_overwrite* later than the latest recorded run time. Retrying does not roll back prior writes.
 
         Returns:
             The run time of the batch run, or None when the engine has no issue history.
@@ -1628,7 +1635,9 @@ class DQEngine(DQEngineBase):
         run_time = (self._engine.run_time_overwrite or self._server_run_time()).astimezone(timezone.utc)
         latest = self._issue_history.latest_observed_run_time()
         if latest is not None and run_time <= latest:
-            raise InvalidParameterError(f"Issue tracking run time {run_time} must be later than {latest}.")
+            raise InvalidParameterError(
+                f"Issue tracking run time {run_time} must be later than {latest}. Use a later run_time_overwrite."
+            )
         return run_time
 
     def _observation_saver(
@@ -1699,7 +1708,7 @@ class DQEngine(DQEngineBase):
         output_config: OutputConfig | None,
         use_cached_result: bool,
         after_writes: Callable[[], None] | None,
-    ) -> tuple[DataFrame, Observation | None, StreamingQuery | None]:
+    ) -> tuple[Observation | None, StreamingQuery | None]:
         """
         Writes the checked data to *output_config* (when provided), then runs *after_writes*.
 
@@ -1714,8 +1723,8 @@ class DQEngine(DQEngineBase):
             after_writes: Optional action run after the write, while the checked data is still cached.
 
         Returns:
-            The checked DataFrame with its summary metrics observed, the Spark Observation (None without an observer or
-            when no metrics apply), and the output streaming query (None for batch writes or when nothing is written).
+            The populated Spark Observation (None without an observer or when no metrics apply) and the output
+            streaming query (None for batch writes or when nothing is written).
         """
         persisted = use_cached_result and after_writes is not None and persist_if_supported(unobserved.df, self.spark)
         try:
@@ -1727,10 +1736,12 @@ class DQEngine(DQEngineBase):
             output_query = save_dataframe_as_table(checked_df, output_config) if output_config is not None else None
             if after_writes is not None:
                 after_writes()
+            if output_config is None and observation is not None:
+                checked_df.count()
         finally:
             if persisted:
                 unobserved.df.unpersist()
-        return checked_df, observation, output_query
+        return observation, output_query
 
     def _save_valid_and_invalid(
         self,
@@ -1846,7 +1857,12 @@ class DQEngine(DQEngineBase):
         tracked and written using *metrics_config*.
 
         With an *issue_history*, the change-only issue observations are appended per batch. The observations and the
-        summary metrics row of the run share one *run_time*, so they join on (*run_id*, *run_time*).
+        summary metrics row share one *run_time* with the actions, and join on (*run_id*, *run_time*).
+
+        Tracked saves are not atomic across tables. Output and quarantine writes, when configured, precede the
+        observations append. If the append fails, those writes remain and summary metrics are not saved. If history
+        creation fails with an error other than busy, the outputs and observations remain but summary metrics are not
+        saved. If the metrics save fails, the outputs, observations, and any created history table remain.
 
         Args:
             input_config: Input configuration (e.g., table/view or file location and read options).
@@ -1924,16 +1940,16 @@ class DQEngine(DQEngineBase):
                 output_streaming_query = (
                     save_dataframe_as_table(checked_df, output_config) if output_config is not None else None
                 )
+                if output_config is None:
+                    metrics_only_df = checked_df
             else:
                 check_result = self._check_rules_for_save(df, checks, ref_dfs)
-                checked_df, batch_observation, output_streaming_query = self._save_output_and_observations(
+                batch_observation, output_streaming_query = self._save_output_and_observations(
                     check_result,
                     output_config,
                     use_cached_result,
                     self._observation_saver(check_result, issue_run_time),
                 )
-            if output_config is None:
-                metrics_only_df = checked_df
             target_streaming_query = output_streaming_query
 
         rule_set_fingerprint = compute_rule_set_fingerprint(checks) if checks else None
@@ -1998,7 +2014,12 @@ class DQEngine(DQEngineBase):
         tracked and written using *metrics_config*.
 
         With an *issue_history*, the change-only issue observations are appended per batch. The observations and the
-        summary metrics row of the run share one *run_time*, so they join on (*run_id*, *run_time*).
+        summary metrics row share one *run_time* with the actions, and join on (*run_id*, *run_time*).
+
+        Tracked saves are not atomic across tables. Output and quarantine writes, when configured, precede the
+        observations append. If the append fails, those writes remain and summary metrics are not saved. If history
+        creation fails with an error other than busy, the outputs and observations remain but summary metrics are not
+        saved. If the metrics save fails, the outputs, observations, and any created history table remain.
 
         Args:
             input_config: Input configuration (e.g., table/view or file location and read options).
@@ -2089,18 +2110,18 @@ class DQEngine(DQEngineBase):
                 output_streaming_query = (
                     save_dataframe_as_table(checked_df, output_config) if output_config is not None else None
                 )
+                if output_config is None:
+                    metrics_only_df = checked_df
             else:
                 check_result = self._check_rules_for_save(
                     df, deserialize_checks(checks, custom_check_functions), ref_dfs
                 )
-                checked_df, batch_observation, output_streaming_query = self._save_output_and_observations(
+                batch_observation, output_streaming_query = self._save_output_and_observations(
                     check_result,
                     output_config,
                     use_cached_result,
                     self._observation_saver(check_result, issue_run_time),
                 )
-            if output_config is None:
-                metrics_only_df = checked_df
             target_streaming_query = output_streaming_query
 
         rule_set_fingerprint = (
