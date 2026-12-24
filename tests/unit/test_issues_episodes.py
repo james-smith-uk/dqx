@@ -9,28 +9,26 @@ from databricks.labs.dqx.issues.episodes import build_episode_view_ddl, build_is
 
 EXPECTED_VIEW_DDL = """CREATE OR REPLACE VIEW `main`.`dq`.`orders_issue_episodes` AS
 WITH versions AS (
-  SELECT `order_id`, `failed_fingerprints`, `run_id`, `run_time`, `__START_AT` AS `_dqx_start_at`, `__END_AT` AS `_dqx_end_at`,
+  SELECT `order_id` AS `_key_0`, `failed_fingerprints`, `run_id`, `__START_AT` AS `_dqx_start_at`, `__END_AT` AS `_dqx_end_at`,
     `__START_AT`.`run_time` AS `_dqx_start_time`, `__END_AT`.`run_time` AS `_dqx_end_time`
   FROM `main`.`dq`.`orders_issue_history`
 ),
 ordered AS (
   SELECT *,
-    row_number() OVER (PARTITION BY `order_id` ORDER BY `_dqx_start_at`, `_dqx_end_at` NULLS LAST) AS `_dqx_version_idx`,
-    CASE WHEN `_dqx_end_at` = lead(`_dqx_start_at`) OVER (PARTITION BY `order_id` ORDER BY `_dqx_start_at`, `_dqx_end_at` NULLS LAST)
-      THEN lead(`run_id`) OVER (PARTITION BY `order_id` ORDER BY `_dqx_start_at`, `_dqx_end_at` NULLS LAST) END AS `_dqx_next_run_id`,
-    CASE WHEN `_dqx_end_at` = lead(`_dqx_start_at`) OVER (PARTITION BY `order_id` ORDER BY `_dqx_start_at`, `_dqx_end_at` NULLS LAST)
-      THEN lead(`run_time`) OVER (PARTITION BY `order_id` ORDER BY `_dqx_start_at`, `_dqx_end_at` NULLS LAST) END AS `_dqx_next_run_time`
+    row_number() OVER (PARTITION BY `_key_0` ORDER BY `_dqx_start_at`, `_dqx_end_at` NULLS LAST) AS `_dqx_version_idx`,
+    CASE WHEN `_dqx_end_at` = lead(`_dqx_start_at`) OVER (PARTITION BY `_key_0` ORDER BY `_dqx_start_at`, `_dqx_end_at` NULLS LAST)
+      THEN lead(`run_id`) OVER (PARTITION BY `_key_0` ORDER BY `_dqx_start_at`, `_dqx_end_at` NULLS LAST) END AS `_dqx_next_run_id`
   FROM versions
 ),
 present AS (
-  SELECT `order_id`, `_dqx_version_idx`, `_dqx_start_time`, `_dqx_end_time`, `run_id`, `run_time`, `_dqx_next_run_id`, `_dqx_next_run_time`,
+  SELECT `_key_0`, `_dqx_version_idx`, `_dqx_start_time`, `_dqx_end_time`, `run_id`, `_dqx_next_run_id`,
     explode(`failed_fingerprints`) AS `rule_fingerprint`
   FROM ordered
 ),
 with_previous AS (
   SELECT *,
-    lag(`_dqx_version_idx`) OVER (PARTITION BY `order_id`, `rule_fingerprint` ORDER BY `_dqx_version_idx`) AS `_dqx_prev_idx`,
-    lag(`_dqx_next_run_id`) OVER (PARTITION BY `order_id`, `rule_fingerprint` ORDER BY `_dqx_version_idx`) AS `_dqx_prev_next_run_id`
+    lag(`_dqx_version_idx`) OVER (PARTITION BY `_key_0`, `rule_fingerprint` ORDER BY `_dqx_version_idx`) AS `_dqx_prev_idx`,
+    lag(`_dqx_next_run_id`) OVER (PARTITION BY `_key_0`, `rule_fingerprint` ORDER BY `_dqx_version_idx`) AS `_dqx_prev_next_run_id`
   FROM present
 ),
 with_gaps AS (
@@ -41,20 +39,18 @@ with_gaps AS (
 ),
 islands AS (
   SELECT *,
-    sum(`_dqx_new_episode`) OVER (PARTITION BY `order_id`, `rule_fingerprint` ORDER BY `_dqx_version_idx`
+    sum(`_dqx_new_episode`) OVER (PARTITION BY `_key_0`, `rule_fingerprint` ORDER BY `_dqx_version_idx`
       ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS `_dqx_episode_no`
   FROM with_gaps
 ),
 episodes AS (
-  SELECT `order_id`, `rule_fingerprint`, `_dqx_episode_no`,
+  SELECT `_key_0`, `rule_fingerprint`, `_dqx_episode_no`,
     min_by(`_dqx_start_time`, `_dqx_version_idx`) AS `valid_from`,
     min_by(`run_id`, `_dqx_version_idx`) AS `opened_run_id`,
-    min_by(`run_time`, `_dqx_version_idx`) AS `_dqx_opened_run_time`,
     max_by(`_dqx_end_time`, `_dqx_version_idx`) AS `valid_to`,
-    max_by(`_dqx_next_run_id`, `_dqx_version_idx`) AS `resolved_run_id`,
-    max_by(`_dqx_next_run_time`, `_dqx_version_idx`) AS `_dqx_resolved_run_time`
+    max_by(`_dqx_next_run_id`, `_dqx_version_idx`) AS `resolved_run_id`
   FROM islands
-  GROUP BY `order_id`, `rule_fingerprint`, `_dqx_episode_no`
+  GROUP BY `_key_0`, `rule_fingerprint`, `_dqx_episode_no`
 ),
 entries AS (
   SELECT `run_id`, `run_time`, `entry`.`check_name` AS `check_name`, `entry`.`rule_fingerprint` AS `rule_fingerprint`
@@ -73,9 +69,9 @@ latest_names AS (
   GROUP BY `rule_fingerprint`
 ),
 run_refs AS (
-  SELECT `opened_run_id` AS `_dqx_ref_run_id`, `_dqx_opened_run_time` AS `_dqx_ref_time` FROM episodes
+  SELECT `opened_run_id` AS `_dqx_ref_run_id`, `valid_from` AS `_dqx_ref_time` FROM episodes
   UNION
-  SELECT `resolved_run_id` AS `_dqx_ref_run_id`, `_dqx_resolved_run_time` AS `_dqx_ref_time` FROM episodes
+  SELECT `resolved_run_id` AS `_dqx_ref_run_id`, `valid_to` AS `_dqx_ref_time` FROM episodes
   WHERE `resolved_run_id` IS NOT NULL
 ),
 resolution_points AS (
@@ -107,27 +103,27 @@ rule_sets AS (
   JOIN check_entries c ON c.`run_id` = t.`_dqx_ref_run_id` AND c.`run_time` <=> t.`_dqx_resolved_time`
 ),
 named AS (
-  SELECT e.`order_id`, e.`rule_fingerprint`, e.`_dqx_episode_no`, e.`valid_from`, e.`valid_to`,
-    e.`opened_run_id`, e.`resolved_run_id`, e.`_dqx_resolved_run_time`,
+  SELECT e.`_key_0`, e.`rule_fingerprint`, e.`_dqx_episode_no`, e.`valid_from`, e.`valid_to`,
+    e.`opened_run_id`, e.`resolved_run_id`,
     coalesce(o.`check_name`, l.`_dqx_latest_check_name`) AS `check_name`
   FROM episodes e
   LEFT JOIN rule_sets o
-    ON o.`_dqx_ref_run_id` = e.`opened_run_id` AND o.`_dqx_ref_time` = e.`_dqx_opened_run_time` AND o.`rule_fingerprint` = e.`rule_fingerprint`
+    ON o.`_dqx_ref_run_id` = e.`opened_run_id` AND o.`_dqx_ref_time` = e.`valid_from` AND o.`rule_fingerprint` = e.`rule_fingerprint`
   LEFT JOIN latest_names l ON l.`rule_fingerprint` = e.`rule_fingerprint`
 ),
 judged AS (
-  SELECT n.`order_id`, n.`rule_fingerprint`, n.`valid_from`, n.`valid_to`, n.`opened_run_id`, n.`resolved_run_id`,
+  SELECT n.`_key_0`, n.`rule_fingerprint`, n.`valid_from`, n.`valid_to`, n.`opened_run_id`, n.`resolved_run_id`,
     n.`check_name`,
     max(CASE WHEN c.`rule_fingerprint` = n.`rule_fingerprint` THEN 1 ELSE 0 END) AS `_dqx_fp_in_closing_run`,
     max(CASE WHEN c.`check_name` = n.`check_name` THEN 1 ELSE 0 END) AS `_dqx_name_in_closing_run`
   FROM named n
   LEFT JOIN rule_sets c
-    ON c.`_dqx_ref_run_id` = n.`resolved_run_id` AND c.`_dqx_ref_time` = n.`_dqx_resolved_run_time`
+    ON c.`_dqx_ref_run_id` = n.`resolved_run_id` AND c.`_dqx_ref_time` = n.`valid_to`
     AND (c.`rule_fingerprint` = n.`rule_fingerprint` OR c.`check_name` = n.`check_name`)
-  GROUP BY n.`order_id`, n.`rule_fingerprint`, n.`_dqx_episode_no`, n.`valid_from`, n.`valid_to`, n.`opened_run_id`,
+  GROUP BY n.`_key_0`, n.`rule_fingerprint`, n.`_dqx_episode_no`, n.`valid_from`, n.`valid_to`, n.`opened_run_id`,
     n.`resolved_run_id`, n.`check_name`
 )
-SELECT `order_id`, `rule_fingerprint`, `check_name`, `valid_from`, `valid_to`, `valid_to` IS NULL AS `is_current`,
+SELECT `_key_0` AS `order_id`, `rule_fingerprint`, `check_name`, `valid_from`, `valid_to`, `valid_to` IS NULL AS `is_current`,
   `opened_run_id`, `resolved_run_id`,
   CASE
     WHEN `valid_to` IS NULL THEN NULL
@@ -156,9 +152,10 @@ def test_episode_view_ddl_text():
 def test_episode_view_ddl_quotes_every_key_column_and_escapes_backticks():
     ddl = build_episode_view_ddl(_config(["order id", "a`b"]), "main.dq.dq_metrics", "main.dq.episodes")
 
-    assert "e.`order id`, e.`a``b`" in ddl
-    assert "PARTITION BY `order id`, `a``b`, `rule_fingerprint`" in ddl
-    assert "GROUP BY `order id`, `a``b`, `rule_fingerprint`" in ddl
+    assert "SELECT `order id` AS `_key_0`, `a``b` AS `_key_1`," in ddl
+    assert "PARTITION BY `_key_0`, `_key_1`, `rule_fingerprint`" in ddl
+    assert "GROUP BY `_key_0`, `_key_1`, `rule_fingerprint`" in ddl
+    assert "SELECT `_key_0` AS `order id`, `_key_1` AS `a``b`," in ddl
 
 
 def test_episode_view_ddl_quotes_multi_part_locations_as_separate_identifiers():

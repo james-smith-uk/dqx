@@ -23,7 +23,7 @@ from databricks.sdk.service.catalog import SchemaInfo
 
 from databricks.labs.dqx.config import IssueTrackingConfig, OutputConfig
 from databricks.labs.dqx.issues.episodes import build_episode_view_ddl, build_issue_episodes
-from databricks.labs.dqx.sql_utils import quote_table_name
+from databricks.labs.dqx.sql_utils import quote_column_name, quote_table_name
 
 from tests.constants import TEST_CATALOG
 from tests.integration.conftest import ISSUE_HISTORY_SCHEMA
@@ -149,8 +149,10 @@ def _assert_view_matches_episodes(
     view_location = create_view(config=config, metrics_location=metrics_location)
 
     expected = _collect(episodes)
-    actual = _collect(spark.table(view_location))
+    view = spark.table(view_location)
+    actual = _collect(view)
 
+    assert view.columns == episodes.columns
     assert actual == expected
     return expected
 
@@ -420,12 +422,15 @@ def test_null_metrics_run_time_resolves_through_the_fallback(spark, make_issue_t
     assert [(row["check_name"], row["resolution_reason"]) for row in rows] == [(NAME_CHECK, "PASSED")]
 
 
+@pytest.mark.parametrize(
+    "keys", [["order.id", "a`b"], ["order id", "_dqx_version_idx"], ["_dqx_start_at", "_dqx_next_run_id"]]
+)
 def test_literal_composite_keys_match_view(
-    spark: SparkSession, make_issue_table: Callable[..., str], make_episode_view: Callable[..., str]
+    spark: SparkSession, make_issue_table: Callable[..., str], make_episode_view: Callable[..., str], keys: list[str]
 ) -> None:
-    """A composite key with dots and backticks remains literal in the view and DataFrame result."""
-    keys = ["order.id", "a`b"]
-    schema = StructType([*(StructField(key, IntegerType()) for key in keys), *ISSUE_HISTORY_SCHEMA.fields[1:]])
+    """Literal composite keys and working-column names retain their names and order in both results."""
+    stored_keys = ["first_key", "second_key"]
+    schema = StructType([*(StructField(key, IntegerType()) for key in stored_keys), *ISSUE_HISTORY_SCHEMA.fields[1:]])
     history = make_issue_table(
         df=spark.createDataFrame(
             [
@@ -436,13 +441,20 @@ def test_literal_composite_keys_match_view(
             schema,
         )
     )
+    # Delta column mapping permits spaces in declared key names; the factory already owns cleanup of this table.
+    spark.sql(f"ALTER TABLE {quote_table_name(history)} SET TBLPROPERTIES ('delta.columnMapping.mode' = 'name')")
+    for stored, declared in zip(stored_keys, keys):
+        spark.sql(
+            f"ALTER TABLE {quote_table_name(history)} "
+            f"RENAME COLUMN {quote_column_name(stored)} TO {quote_column_name(declared)}"
+        )
     metrics = make_issue_table(
         df=_metrics_rows(spark, {"run-1": [_entry(NAME_CHECK, FP_NAME)], "run-2": [_entry(NAME_CHECK, FP_NAME)]})
     )
 
     rows = _assert_view_matches_episodes(spark, make_episode_view, history, metrics, keys=keys)
 
-    assert sorted((row["order.id"], row["a`b"], row["resolution_reason"]) for row in rows) == [
+    assert sorted((row[keys[0]], row[keys[1]], row["resolution_reason"]) for row in rows) == [
         (1, 10, "PASSED"),
         (1, 20, None),
     ]
@@ -451,7 +463,7 @@ def test_literal_composite_keys_match_view(
 def test_updated_version_run_references_match_view(
     spark: SparkSession, make_issue_table: Callable[..., str], make_episode_view: Callable[..., str]
 ) -> None:
-    """The view pairs run identifiers with last-writer times while preserving validity boundaries."""
+    """The view uses boundary times even when later same-state writes update version run metadata."""
     history = make_issue_table(
         df=spark.createDataFrame(
             [
@@ -476,7 +488,39 @@ def test_updated_version_run_references_match_view(
     rows = _assert_view_matches_episodes(spark, make_episode_view, history, metrics)
 
     assert [(row["check_name"], row["valid_from"], row["valid_to"], row["resolution_reason"]) for row in rows] == [
-        (NAME_CHECK, T1, T3, "RULE_CHANGED")
+        ("old_name", T1, T3, "PASSED")
+    ]
+
+
+def test_updated_successor_run_uses_earliest_metrics_when_boundary_is_earlier(
+    spark: SparkSession, make_issue_table: Callable[..., str], make_episode_view: Callable[..., str]
+) -> None:
+    """A later run updates the passing successor; its earliest metrics supply the rule set at the earlier boundary."""
+    history = make_issue_table(
+        df=spark.createDataFrame(
+            [
+                _version(1, [FP_NAME], "run-1", T1, T2),
+                (1, [], "run-later", T4, (T2,), None),
+            ],
+            ISSUE_HISTORY_SCHEMA,
+        )
+    )
+    metrics = make_issue_table(
+        df=_metrics_at(
+            spark,
+            [
+                ("run-1", T1, [_entry(NAME_CHECK, FP_NAME)]),
+                ("run-2", T2, [_entry(NAME_CHECK, FP_NAME_CHANGED)]),
+                ("run-later", T3, [_entry(NAME_CHECK, FP_NAME)]),
+                ("run-later", T4, [_entry(NAME_CHECK, FP_NAME_CHANGED)]),
+            ],
+        )
+    )
+
+    rows = _assert_view_matches_episodes(spark, make_episode_view, history, metrics)
+
+    assert [(row["resolved_run_id"], row["valid_to"], row["resolution_reason"]) for row in rows] == [
+        ("run-later", T2, "PASSED")
     ]
 
 

@@ -343,8 +343,8 @@ def test_literal_composite_keys_and_working_column_names(spark: SparkSession, ke
     ]
 
 
-def test_updated_version_uses_last_writer_run_times(spark: SparkSession) -> None:
-    """Updated run references choose last-writer metrics without moving validity boundaries."""
+def test_updated_version_uses_boundary_run_times(spark: SparkSession) -> None:
+    """Later same-state writes do not move the metrics lookup beyond the episode boundaries."""
     history = _history(
         spark,
         [
@@ -364,7 +364,7 @@ def test_updated_version_uses_last_writer_run_times(spark: SparkSession) -> None
 
     episodes = build_issue_episodes(history, metrics, CONFIG)
 
-    assert _rows(episodes) == [_episode(1, FP_NAME, NAME_CHECK, T1, T3, False, "run-1", "run-2", "RULE_CHANGED")]
+    assert _rows(episodes) == [_episode(1, FP_NAME, "old_name", T1, T3, False, "run-1", "run-2", "PASSED")]
 
 
 def test_missing_closing_metrics_is_rule_removed(spark: SparkSession) -> None:
