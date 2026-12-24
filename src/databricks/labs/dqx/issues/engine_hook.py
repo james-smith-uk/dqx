@@ -1,6 +1,7 @@
 """Batch save hook that appends issue observations and creates the history table on first use (spec section 5.5)."""
 
 import logging
+from collections.abc import Set
 from datetime import datetime, timedelta, timezone
 
 import pyspark.sql.functions as F
@@ -8,9 +9,9 @@ from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql.types import StructField
 
 from databricks.labs.dqx.config import IssueTrackingConfig
-from databricks.labs.dqx.errors import ComputationError
+from databricks.labs.dqx.errors import ComputationError, IssueHistoryBusyError
 from databricks.labs.dqx.io import save_dataframe_as_table
-from databricks.labs.dqx.issues.history import DQIssueHistory, IssueHistoryBusyError
+from databricks.labs.dqx.issues.history import DQIssueHistory
 from databricks.labs.dqx.issues.observations import build_issue_observations
 from databricks.labs.dqx.rule import DQRule
 from databricks.labs.dqx.sql_utils import quote_column_name
@@ -24,7 +25,7 @@ def save_issue_observations(
     checked_df: DataFrame,
     issue_history: DQIssueHistory,
     checks: list[DQRule],
-    skipped_fingerprints: frozenset[str],
+    skipped_fingerprints: Set[str],
     run_id: str,
     run_time: datetime,
     errors_column: str,
@@ -62,7 +63,7 @@ def save_issue_observations(
         open_issues_df,
         run_id,
         run_time,
-        skipped_fingerprints,
+        skipped_fingerprints=skipped_fingerprints,
         errors_column=errors_column,
         warnings_column=warnings_column,
     )

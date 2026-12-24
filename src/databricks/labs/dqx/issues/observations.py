@@ -78,7 +78,8 @@ def build_issue_observations(
         open_issues_df: Last known failed set per open key, as returned by *read_open_issues*: the key columns
             and *failed_fingerprints*. None when nothing is open yet.
         run_id: Run identifier, the same as in the summary metrics table.
-        run_time: Run timestamp used for every observation of this run.
+        run_time: Run timestamp used for every observation of this run. It must be strictly greater than every run
+            time already observed for the dataset.
         skipped_fingerprints: Rule fingerprints of the checks the engine skipped in this run (see above), empty
             when none was skipped. Their filters are never compiled.
         errors_column: Name of the errors result column.

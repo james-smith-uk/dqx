@@ -1,5 +1,7 @@
 """Open-key lookup: the last known failed set of every key with open issues (spec section 5.1)."""
 
+from datetime import datetime, timedelta, timezone
+
 import pyspark.sql.functions as F
 from pyspark.sql import Column, DataFrame, SparkSession, Window
 
@@ -18,6 +20,36 @@ from databricks.labs.dqx.utils import table_exists
 _WATERMARK_COLUMN = "_history_watermark"
 _RANK_COLUMN = "_observation_rank"
 _SEQUENCE_COLUMN = "_sequence"
+
+
+def latest_observed_run_time(spark: SparkSession, config: IssueTrackingConfig) -> datetime | None:
+    """Returns the latest run time across the observations and history, including processed deletes.
+
+    Args:
+        spark: Spark session.
+        config: Issue tracking configuration.
+
+    Returns:
+        The latest run time in UTC, or None when neither table has any recorded run time.
+    """
+    config.validate()
+    history_name = config.history_location
+    observations_name = config.observations_config.location
+    watermark = _history_watermark(spark.table(history_name)) if table_exists(spark, history_name) else None
+    if table_exists(spark, observations_name):
+        observed = spark.table(observations_name).agg(F.max(F.col(RUN_TIME_COLUMN)).alias(RUN_TIME_COLUMN))
+        if watermark is not None:
+            watermark = observed.crossJoin(watermark).select(
+                F.greatest(F.col(RUN_TIME_COLUMN), F.col(_WATERMARK_COLUMN)).alias(_WATERMARK_COLUMN)
+            )
+        else:
+            watermark = observed.withColumnRenamed(RUN_TIME_COLUMN, _WATERMARK_COLUMN)
+    if watermark is None:
+        return None
+    row = watermark.select(F.unix_micros(F.col(_WATERMARK_COLUMN))).first()
+    if row is None or row[0] is None:
+        return None
+    return datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=row[0])
 
 
 def read_open_issues(spark: SparkSession, config: IssueTrackingConfig) -> DataFrame | None:
@@ -117,9 +149,8 @@ def _history_watermark(history: DataFrame) -> DataFrame:
 def _at_or_above_watermark(observations: DataFrame, history: DataFrame) -> DataFrame:
     """Keeps the observations with *run_time* at or above the history watermark, or all when history is empty.
 
-    At or above, as the spec defines it (section 5.1): an observation at the watermark may not be processed yet, for
-    example when two runs share a *run_time*. Overlaying one that is processed is harmless, since the history holds
-    the same state for it.
+    An observation from the run at the watermark may not be processed yet. Overlaying one that is processed is
+    harmless, since the history holds the same state for it.
     """
     watermark = _history_watermark(history)
     at_or_above = F.col(_WATERMARK_COLUMN).isNull() | (F.col(RUN_TIME_COLUMN) >= F.col(_WATERMARK_COLUMN))

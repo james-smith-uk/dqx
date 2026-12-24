@@ -8,6 +8,7 @@ running refresh.
 """
 
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import NamedTuple
 
@@ -16,19 +17,23 @@ import pytest
 from pyspark.sql import SparkSession
 
 from databricks.sdk import WorkspaceClient
-from databricks.labs.pytester.fixtures.baseline import factory
+from databricks.sdk.service.catalog import SchemaInfo
 
 from databricks.labs.dqx.check_funcs import is_in_range, is_not_null
 from databricks.labs.dqx.checks_serializer import deserialize_checks
 from databricks.labs.dqx.config import ExtraParams, InputConfig, IssueTrackingConfig, OutputConfig
 from databricks.labs.dqx.engine import DQEngine
-from databricks.labs.dqx.issues import DQIssueHistory
+from databricks.labs.dqx.errors import InvalidParameterError
+from databricks.labs.dqx.issues import DQIssueHistory, latest_observed_run_time
 from databricks.labs.dqx.metrics_observer import DQMetricsObserver
 from databricks.labs.dqx.rule import DQRowRule, DQRule
+from databricks.labs.dqx.sql_utils import quote_table_name
 
 from tests.constants import TEST_CATALOG
+from tests.integration import test_issue_history
 
 
+reserve_issue_history_table = test_issue_history.reserve_issue_history_table
 INPUT_SCHEMA = "order_id int, name string, amount int"
 CHECKS: list[DQRule] = [
     DQRowRule(name="name_not_null", check_func=is_not_null, column="name"),
@@ -137,16 +142,23 @@ def _expected(by_metadata: bool) -> _Expected:
 
 
 @pytest.fixture
-def make_history_table(spark: SparkSession):
-    """Factory for the name of an issue history streaming table. The table is dropped even when the test fails."""
-
-    def create(*, location: str) -> str:
-        return location
-
-    def delete(location: str) -> None:
-        spark.sql(f"DROP TABLE IF EXISTS {location}")
-
-    yield from factory("issue history table", create, delete)
+def issue_save_tables(
+    make_schema: Callable[..., SchemaInfo],
+    make_random: Callable[[int], str],
+    reserve_issue_history_table: Callable[..., str],
+) -> _Tables:
+    """Reserves a fresh schema and registers issue tables for cleanup."""
+    schema = make_schema(catalog_name=TEST_CATALOG)
+    base = f"{TEST_CATALOG}.{schema.name}"
+    suffix = make_random(8).lower()
+    return _Tables(
+        input=f"{base}.input_{suffix}",
+        output=f"{base}.output_{suffix}",
+        quarantine=f"{base}.quarantine_{suffix}",
+        observations=reserve_issue_history_table(location=f"{base}.observations_{suffix}"),
+        metrics=f"{base}.metrics_{suffix}",
+        history=reserve_issue_history_table(location=f"{base}.history_{suffix}"),
+    )
 
 
 def _issue_rows(spark: SparkSession, observations: str, run_id: str) -> list[tuple[int, list[str]]]:
@@ -269,18 +281,10 @@ def _save_run(
     ],
     ids=["append-key-api", "overwrite-metadata-api", "quarantine-append-metadata-api", "quarantine-overwrite-key-api"],
 )
-def test_issue_tracking_multi_run_batch_save(ws, spark, make_schema, make_random, make_history_table, variant):
-    schema = make_schema(catalog_name=TEST_CATALOG)
-    base = f"{TEST_CATALOG}.{schema.name}"
-    suffix = make_random(8).lower()
-    tables = _Tables(
-        input=f"{base}.input_{suffix}",
-        output=f"{base}.output_{suffix}",
-        quarantine=f"{base}.quarantine_{suffix}",
-        observations=f"{base}.observations_{suffix}",
-        metrics=f"{base}.metrics_{suffix}",
-        history=make_history_table(location=f"{base}.history_{suffix}"),
-    )
+def test_issue_tracking_multi_run_batch_save(
+    ws: WorkspaceClient, spark: SparkSession, issue_save_tables: _Tables, variant: _Variant
+) -> None:
+    tables = issue_save_tables
     config = IssueTrackingConfig(
         keys=["order_id"],
         observations_config=OutputConfig(location=tables.observations),
@@ -307,3 +311,65 @@ def test_issue_tracking_multi_run_batch_save(ws, spark, make_schema, make_random
     assert spark.table(tables.output).count() == expected_output_rows
     if variant.quarantine:
         assert spark.table(tables.quarantine).count() == 6
+
+
+def test_issue_tracking_batch_save_rejects_duplicate_run_time(
+    ws: WorkspaceClient, spark: SparkSession, issue_save_tables: _Tables
+) -> None:
+    tables = issue_save_tables
+    config = IssueTrackingConfig(
+        keys=["order_id"],
+        observations_config=OutputConfig(location=tables.observations),
+        history_location=tables.history,
+    )
+    history = DQIssueHistory(ws, spark, config)
+    variant = _Variant(output_mode="append", quarantine=False, by_metadata=False)
+    spark.createDataFrame([(1, None, 10)], INPUT_SCHEMA).write.format("delta").mode("overwrite").saveAsTable(
+        tables.input
+    )
+    _save_run(ws, spark, history, tables, variant, 1)
+    original_metrics = spark.table(tables.metrics).count()
+
+    spark.createDataFrame([(1, "valid", 10)], INPUT_SCHEMA).write.format("delta").mode("overwrite").saveAsTable(
+        tables.input
+    )
+    with pytest.raises(InvalidParameterError, match="must be later than"):
+        _save_run(ws, spark, history, tables, variant, 1)
+
+    assert _issue_rows(spark, tables.observations, "run-1") == [(1, [CHECKS[0].rule_fingerprint])]
+    assert spark.table(tables.output).count() == 1
+    assert spark.table(tables.metrics).count() == original_metrics
+
+
+def test_latest_observed_run_time_uses_history_after_delete_observation_is_removed(
+    ws: WorkspaceClient, spark: SparkSession, issue_save_tables: _Tables
+) -> None:
+    tables = issue_save_tables
+    config = IssueTrackingConfig(
+        keys=["order_id"],
+        observations_config=OutputConfig(location=tables.observations),
+        history_location=tables.history,
+        apply_as_deletes="op = 'D'",
+    )
+    history = DQIssueHistory(ws, spark, config)
+    variant = _Variant(output_mode="append", quarantine=False, by_metadata=False)
+    schema = f"{INPUT_SCHEMA}, op string"
+    expected = [(1, [CHECKS[0].rule_fingerprint], _T0, None)]
+    assert latest_observed_run_time(spark, config) is None
+    spark.createDataFrame([(1, None, 10, "I")], schema).write.format("delta").mode("overwrite").saveAsTable(
+        tables.input
+    )
+    _save_run(ws, spark, history, tables, variant, 1)
+    _refresh_until(history, spark, tables.history, expected)
+
+    spark.createDataFrame([(1, None, 10, "D")], schema).write.format("delta").mode("overwrite").saveAsTable(
+        tables.input
+    )
+    _save_run(ws, spark, history, tables, variant, 2)
+    assert latest_observed_run_time(spark, config) == RUN_TIMES[1]
+    _refresh_until(history, spark, tables.history, [(1, [CHECKS[0].rule_fingerprint], _T0, _T1)])
+
+    spark.sql(f"DELETE FROM {quote_table_name(tables.observations)} WHERE run_id = 'run-2'").collect()
+    [remaining_run] = spark.table(tables.observations).select("run_id").distinct().collect()
+    assert remaining_run.run_id == "run-1"
+    assert latest_observed_run_time(spark, config) == RUN_TIMES[1]

@@ -4,6 +4,7 @@ import logging
 import os
 import time
 from collections.abc import Mapping
+from datetime import datetime
 
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql.types import StructField
@@ -176,11 +177,13 @@ class DQIssueHistory:
             sequence_field: Field of the *sequence_by* column, if configured.
 
         Raises:
-            InvalidConfigError: If the configuration is invalid or the observations output is not append-mode Delta.
+            InvalidConfigError: If the configuration is invalid, the observations output is not append-mode Delta,
+                or the execution environment is unsupported.
         """
         self.config.validate()
         if self.config.observations_config.format.lower() != "delta":
             raise InvalidConfigError("Issue tracking observations output must use append-mode Delta.")
+        self.validate_execution_environment()
         location = self.config.observations_config.location
         if table_exists(self.spark, location):
             return
@@ -196,6 +199,10 @@ class DQIssueHistory:
     def read_open_issues(self) -> DataFrame | None:
         """Returns the open-key lookup; see *read_open_issues* in *databricks.labs.dqx.issues.open_issues*."""
         return open_issues.read_open_issues(self.spark, self.config)
+
+    def latest_observed_run_time(self) -> datetime | None:
+        """Returns the latest run time recorded in issue observations or history, in UTC."""
+        return open_issues.latest_observed_run_time(self.spark, self.config)
 
     def _execute(self, statement: str) -> None:
         """Runs a statement on the configured SQL warehouse, or on serverless compute through *spark.sql*."""

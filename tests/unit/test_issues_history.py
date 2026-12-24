@@ -159,6 +159,18 @@ def test_create_on_classic_compute_without_warehouse_raises(
     ws.statement_execution.execute_statement.assert_not_called()
 
 
+def test_ensure_observations_table_on_classic_compute_without_warehouse_raises(
+    ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig
+) -> None:
+    issue_history = DQIssueHistory(ws, spark, make_issue_tracking_config(), environ=CLASSIC_ENV)
+
+    with pytest.raises(InvalidConfigError, match="warehouse_id"):
+        issue_history.ensure_observations_table([StructField("order_id", StringType())], None)
+
+    spark.catalog.tableExists.assert_not_called()
+    spark.createDataFrame.assert_not_called()
+
+
 def test_refresh_on_classic_compute_without_warehouse_raises(
     ws: MagicMock, spark: MagicMock, make_issue_tracking_config: MakeConfig
 ) -> None:

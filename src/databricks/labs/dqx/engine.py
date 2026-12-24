@@ -7,7 +7,7 @@ import threading
 import re
 import sys
 from concurrent import futures
-from collections.abc import Callable
+from collections.abc import Callable, Set
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import cached_property
@@ -1619,10 +1619,17 @@ class DQEngine(DQEngineBase):
 
         Returns:
             The run time of the batch run, or None when the engine has no issue history.
+
+        Raises:
+            InvalidParameterError: If the run time is not strictly newer than the latest recorded run time.
         """
         if self._issue_history is None:
             return None
-        return self._engine.run_time_overwrite or self._server_run_time()
+        run_time = (self._engine.run_time_overwrite or self._server_run_time()).astimezone(timezone.utc)
+        latest = self._issue_history.latest_observed_run_time()
+        if latest is not None and run_time <= latest:
+            raise InvalidParameterError(f"Issue tracking run time {run_time} must be later than {latest}.")
+        return run_time
 
     def _observation_saver(
         self,
@@ -1646,7 +1653,7 @@ class DQEngine(DQEngineBase):
             return None
         unobserved = check_result
         return lambda: self._save_issue_observations(
-            unobserved.df, unobserved.checks or [], frozenset(unobserved.skipped_checks or ()), run_time
+            unobserved.df, unobserved.checks or [], unobserved.skipped_checks or set(), run_time
         )
 
     def _server_run_time(self) -> datetime:
@@ -1654,7 +1661,7 @@ class DQEngine(DQEngineBase):
         return server_run_time(self.spark)
 
     def _save_issue_observations(
-        self, checked_df: DataFrame, checks: list[DQRule], skipped_fingerprints: frozenset[str], run_time: datetime
+        self, checked_df: DataFrame, checks: list[DQRule], skipped_fingerprints: Set[str], run_time: datetime
     ) -> None:
         """Appends the issue observations of a batch run to the issue history's observations table."""
         if self._issue_history is None:
