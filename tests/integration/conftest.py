@@ -3,10 +3,19 @@ import os
 import threading
 from datetime import datetime, timezone
 from io import BytesIO
+from collections.abc import Callable, Generator
 from typing import Any
 from unittest.mock import patch
-from pyspark.sql import DataFrame, functions as F
-from pyspark.sql.types import ArrayType, StructType
+from pyspark.sql import DataFrame, SparkSession, functions as F
+from pyspark.sql.types import (
+    ArrayType,
+    BooleanType,
+    IntegerType,
+    StringType,
+    StructField,
+    StructType,
+    TimestampType,
+)
 from pyspark.testing.utils import assertDataFrameEqual
 
 import pytest
@@ -18,6 +27,7 @@ from databricks.sdk.service.catalog import (
     ExternalLineageObject,
     ExternalLineageTable,
     ExternalMetadata,
+    SchemaInfo,
     SystemType,
 )
 from databricks.sdk.service.workspace import ImportFormat
@@ -31,6 +41,7 @@ from databricks.labs.dqx.engine import DQEngine
 from databricks.labs.dqx.installer.mixins import InstallationMixin
 from databricks.labs.dqx.rule import DQRule
 from databricks.labs.dqx.schema import dq_result_schema
+from databricks.labs.dqx.sql_utils import quote_table_name
 from databricks.sdk.service.compute import DataSecurityMode, Kind
 
 from tests.constants import TEST_CATALOG
@@ -857,3 +868,72 @@ def get_rule_set_fingerprint_from_checks(versioning_rules_checks: list[dict] | N
     if not versioning_rules_checks:
         return None
     return versioning_rules_checks[0].get("rule_set_fingerprint", None)
+
+
+# Shape of an issue history table: declared key columns, the tracked attribute and bookkeeping columns.
+# AUTO CDC sequences by struct(run_time[, sequence_by]), so __START_AT / __END_AT are structs; __END_AT is null while
+# a version is current.
+ISSUE_HISTORY_SCHEMA = StructType(
+    [
+        StructField("order_id", IntegerType(), nullable=True),
+        StructField("failed_fingerprints", ArrayType(StringType(), containsNull=False), nullable=False),
+        StructField("run_id", StringType(), nullable=False),
+        StructField("run_time", TimestampType(), nullable=False),
+        StructField(
+            "__START_AT", StructType([StructField("run_time", TimestampType(), nullable=False)]), nullable=True
+        ),
+        StructField("__END_AT", StructType([StructField("run_time", TimestampType(), nullable=False)]), nullable=True),
+    ]
+)
+
+
+@pytest.fixture
+def make_issue_table(
+    spark: SparkSession, make_schema: Callable[..., SchemaInfo], make_random: Callable[[int], str]
+) -> Generator[Callable[..., str], None, None]:
+    """
+    Factory writing a DataFrame to a new Delta table in a fresh schema of the test catalog.
+
+    Yields a callable *create(df) -> str* that returns the fully qualified table name. Tables are dropped by the
+    factory even when the test fails.
+    """
+
+    def create(df: DataFrame) -> str:
+        schema = make_schema(catalog_name=TEST_CATALOG)
+        full_name = f"{TEST_CATALOG}.{schema.name}.issue_{make_random(8).lower()}"
+        df.write.format("delta").mode("overwrite").saveAsTable(full_name)
+        return full_name
+
+    def delete(full_name: str) -> None:
+        spark.sql(f"DROP TABLE IF EXISTS {quote_table_name(full_name)}")
+
+    yield from factory("issue_table", create, delete)
+
+
+@pytest.fixture
+def missing_table_name(make_schema: Callable[..., SchemaInfo]) -> str:
+    """Three-part name of a table that does not exist, in a schema that does."""
+    schema = make_schema(catalog_name=TEST_CATALOG)
+    return f"{TEST_CATALOG}.{schema.name}.missing_issue_table"
+
+
+@pytest.fixture
+def ansi_mode(spark: SparkSession) -> Generator[None, None, None]:
+    """Enables ANSI mode for the test and restores the previous setting afterwards."""
+    original = spark.conf.get("spark.sql.ansi.enabled", "false") or "false"
+    spark.conf.set("spark.sql.ansi.enabled", "true")
+    yield
+    spark.conf.set("spark.sql.ansi.enabled", original)
+
+
+@pytest.fixture
+def raising_filter_udf(spark: SparkSession, make_random: Callable[[int], str]) -> str:
+    """Registers a Boolean Python UDF that raises whenever it is evaluated, and returns its SQL name."""
+
+    # Defined locally so that it is pickled by value: the server cannot import the tests package.
+    def raise_when_evaluated(value: object) -> bool:
+        raise ValueError(f"filter evaluated for {value!r}")
+
+    name = f"dqx_raising_filter_{make_random(8).lower()}"
+    spark.udf.register(name, raise_when_evaluated, BooleanType())
+    return name
