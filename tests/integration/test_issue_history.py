@@ -32,13 +32,30 @@ T1 = datetime(2025, 1, 1, 9)
 
 
 @pytest.fixture
+def reserve_issue_history_table(
+    sql_backend: StatementExecutionBackend,
+) -> Generator[Callable[..., str], None, None]:
+    """Register each table separately so a failed drop cannot prevent cleanup of another table."""
+
+    def create(*, location: str) -> str:
+        return location
+
+    def delete(location: str) -> None:
+        sql_backend.execute(f"DROP TABLE IF EXISTS {quote_table_name(location)}")
+        logger.info("Cleaned up issue history test table.")
+
+    yield from factory("issue_history_table", create, delete)
+
+
+@pytest.fixture
 def make_issue_history(
     ws: WorkspaceClient,
     spark: SparkSession,
     make_schema: Callable[..., SchemaInfo],
     make_random: Callable[[int], str],
     env_or_skip: Callable[[str], str],
-) -> Generator[MakeHistory, None, None]:
+    reserve_issue_history_table: Callable[..., str],
+) -> MakeHistory:
     """Register table names before creation so even a failed CREATE is cleaned up by the factory."""
 
     def create(*, warehouse: bool = True, sequence_by: str | None = None) -> DQIssueHistory:
@@ -47,36 +64,43 @@ def make_issue_history(
         prefix = f"{schema.full_name}.history_{make_random(8).lower()}"
         config = IssueTrackingConfig(
             keys=["order_id"],
-            observations_config=OutputConfig(location=f"{prefix}_observations"),
-            history_location=f"{prefix}_history",
+            history_location=reserve_issue_history_table(location=f"{prefix}_history"),
+            observations_config=OutputConfig(location=reserve_issue_history_table(location=f"{prefix}_observations")),
             warehouse_id=env_or_skip("DATABRICKS_WAREHOUSE_ID") if warehouse else None,
             apply_as_deletes="op = 'D'",
             sequence_by=sequence_by,
         )
         return DQIssueHistory(ws, spark, config)
 
-    def delete(history: DQIssueHistory) -> None:
-        for location in (history.config.history_location, history.config.observations_config.location):
-            spark.sql(f"DROP TABLE IF EXISTS {quote_table_name(location)}").collect()
-            assert not spark.catalog.tableExists(location)
-            logger.info("Cleaned up issue history test table.")
-
-    yield from factory("issue_history", create, delete)
+    return create
 
 
-@pytest.mark.parametrize("sequence_by", [None, "updated_at"])
-def test_warehouse_history_tracks_resolution_and_delete(
+@pytest.mark.parametrize(
+    ("warehouse", "sequence_by"),
+    [
+        pytest.param(True, None, id="warehouse"),
+        pytest.param(True, "updated_at", id="warehouse_sequence"),
+        pytest.param(False, None, id="serverless_spark"),
+    ],
+)
+def test_history_tracks_resolution_and_delete(
     ws: WorkspaceClient,
     spark: SparkSession,
     sql_backend: StatementExecutionBackend,
     make_issue_history: MakeHistory,
+    env_or_skip: Callable[[str], str],
+    warehouse: bool,
     sequence_by: str | None,
 ) -> None:
     """Failing keys become SCD2 versions, a passing run resolves one, and a delete closes another."""
-    history = make_issue_history(sequence_by=sequence_by)
+    if not warehouse:
+        env_or_skip("DATABRICKS_SERVERLESS_COMPUTE_ID")
+    history = make_issue_history(warehouse=warehouse, sequence_by=sequence_by)
     config = history.config
-    sequence_field = StructField("updated_at", IntegerType()) if sequence_by else None
-    history.ensure_observations_table([StructField("order_id", IntegerType())], sequence_field)
+    history.ensure_observations_table(
+        [StructField("order_id", IntegerType())],
+        StructField("updated_at", IntegerType()) if sequence_by else None,
+    )
     checks: list[DQRule] = [DQRowRule(name="name_not_null", check_func=is_not_null, column="name")]
     fingerprint = checks[0].rule_fingerprint
     engine = DQEngineCore(workspace_client=ws, spark=spark)
@@ -114,41 +138,34 @@ def test_warehouse_history_tracks_resolution_and_delete(
         # the asynchronous or event-triggered refresh is still active.
         sql_backend.execute(build_refresh_sql(config))
 
-    wait_for_refresh()
+    if warehouse:
+        wait_for_refresh()
     versions = spark.table(config.history_location)
     expected_fields = [StructField("run_time", TimestampType())]
     if sequence_by:
         expected_fields.append(StructField("updated_at", IntegerType()))
-    expected_type = StructType(expected_fields).simpleString()
     for column in ("__START_AT", "__END_AT"):
         observed_type = versions.schema[column].dataType.simpleString()
         logger.info(f"Observed {column} type: {observed_type}")
-        assert observed_type == expected_type
+        assert observed_type == StructType(expected_fields).simpleString()
     assert "is_delete" not in versions.columns
     rows = (
         versions.selectExpr(
-            "order_id", "failed_fingerprints", "__START_AT.run_time AS start_time", "__END_AT.run_time AS end_time"
+            "order_id",
+            "failed_fingerprints",
+            "run_id",
+            "__START_AT.run_time AS start_time",
+            "__END_AT.run_time AS end_time",
         )
         .orderBy("order_id", "start_time")
         .collect()
     )
-    assert [(row.order_id, row.failed_fingerprints, row.start_time, row.end_time) for row in rows] == [
-        (1, [fingerprint], T0, T1),
-        (1, [], T1, None),
-        (2, [fingerprint], T0, None),
-        (3, [fingerprint], T0, T1),
+    assert [(row.order_id, row.failed_fingerprints, row.run_id, row.start_time, row.end_time) for row in rows] == [
+        (1, [fingerprint], "failing", T0, T1),
+        (1, [], "passing", T1, None),
+        (2, [fingerprint], "failing", T0, None),
+        (3, [fingerprint], "failing", T0, T1),
     ]
     open_issues = history.read_open_issues()
     assert open_issues is not None
     assert [(row.order_id, row.failed_fingerprints) for row in open_issues.collect()] == [(2, [fingerprint])]
-
-
-def test_serverless_spark_creates_history(make_issue_history: MakeHistory, env_or_skip: Callable[[str], str]) -> None:
-    """Exercise CREATE through the serverless Spark SQL path when serverless compute is configured."""
-    env_or_skip("DATABRICKS_SERVERLESS_COMPUTE_ID")
-    history = make_issue_history(warehouse=False)
-    history.ensure_observations_table([StructField("order_id", IntegerType())], None)
-
-    history.create()
-
-    assert history.history_exists()
